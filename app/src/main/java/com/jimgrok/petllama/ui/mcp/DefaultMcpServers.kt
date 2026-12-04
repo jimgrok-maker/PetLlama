@@ -29,9 +29,14 @@ object DefaultMcpServers {
     }
 
     fun catalog(): List<McpServerEntity> {
-        val fetch = McpPresets.all.single { it.id == "fetch" }
-        val time = McpPresets.all.single { it.id == "time" }
-        return listOf(
+        // Missing presets or a null serverFor() are skipped rather than
+        // crashing: this runs during Application.onCreate(), so a renamed
+        // preset ID should degrade gracefully instead of taking the app down.
+        fun presetServer(id: String): McpServerEntity? {
+            val preset = McpPresets.all.firstOrNull { it.id == id } ?: return null
+            return preset.serverFor(preset.defaultUrl)?.copy(enabled = true)
+        }
+        return listOfNotNull(
             McpServerEntity(
                 name = "github",
                 url = "https://api.githubcopilot.com/mcp",
@@ -46,8 +51,8 @@ object DefaultMcpServers {
                 headersJson = "[]",
                 enabled = true
             ),
-            fetch.serverFor(fetch.defaultUrl)!!.copy(enabled = true),
-            time.serverFor(time.defaultUrl)!!.copy(enabled = true)
+            presetServer("fetch"),
+            presetServer("time")
         )
     }
 }
