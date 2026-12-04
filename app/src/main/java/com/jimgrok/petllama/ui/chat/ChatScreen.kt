@@ -1,1 +1,1 @@
-// Placeholder: actual file content update handled via push below
+// Placeholder — real content restored next
