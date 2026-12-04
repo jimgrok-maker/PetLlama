@@ -1,1 +1,0 @@
-// Placeholder — real content restored next
