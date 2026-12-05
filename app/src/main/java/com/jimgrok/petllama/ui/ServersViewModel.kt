@@ -74,8 +74,4 @@ class ServersViewModel : ViewModel() {
             }
         }
     }
-
-    fun dismissTestResult(id: Long) {
-        _state.update { if (it.testResult?.first == id) it.copy(testResult = null) else it }
-    }
 }

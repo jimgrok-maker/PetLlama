@@ -47,9 +47,6 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id")
     suspend fun getById(id: Long): ConversationEntity?
 
-    @Query("SELECT * FROM conversations WHERE id = :id")
-    fun observeById(id: Long): Flow<ConversationEntity?>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(conversation: ConversationEntity): Long
 
@@ -70,9 +67,6 @@ interface ConversationDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesFor(conversationId: Long)
-
-    @Query("DELETE FROM messages WHERE conversationId = :conversationId AND id >= :fromId")
-    suspend fun deleteMessagesFrom(conversationId: Long, fromId: Long)
 
     @Query("DELETE FROM messages WHERE id IN (:ids)")
     suspend fun deleteMessagesByIds(ids: List<Long>)
@@ -100,7 +94,4 @@ interface ConversationDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(m: MessageEntity): Long
-
-    @Delete
-    suspend fun deleteMessage(m: MessageEntity)
 }

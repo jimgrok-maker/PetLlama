@@ -48,14 +48,6 @@ class GenerationService : Service() {
         return START_NOT_STICKY
     }
 
-    @Suppress("Override")
-    fun onTimeout(startId: Int, fgsType: Int) {
-        activeCount.set(0)
-        stopRequested.set(true)
-        releaseWakeLock()
-        stopSelf(startId)
-    }
-
     override fun onDestroy() {
         releaseWakeLock()
         super.onDestroy()
