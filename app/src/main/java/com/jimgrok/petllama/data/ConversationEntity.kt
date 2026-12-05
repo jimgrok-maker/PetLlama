@@ -3,8 +3,6 @@ package com.jimgrok.petllama.data
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
-import androidx.room.Relation
-import androidx.room.Embedded
 
 @Entity(tableName = "conversations")
 data class ConversationEntity(
@@ -37,9 +35,4 @@ data class MessageEntity(
     /** The summary card that replaces older turns in the model request. */
     @ColumnInfo(defaultValue = "0")
     val isSummary: Boolean = false
-)
-
-data class ConversationWithMessages(
-    @Embedded val conversation: ConversationEntity,
-    val messages: List<MessageEntity>
 )

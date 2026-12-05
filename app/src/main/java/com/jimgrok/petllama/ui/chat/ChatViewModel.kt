@@ -21,7 +21,6 @@ import com.jimgrok.petllama.network.LlamaClient
 import com.jimgrok.petllama.network.McpClient
 import com.jimgrok.petllama.network.McpTool
 import com.jimgrok.petllama.network.ModelInfo
-import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ToolCatalog
 import com.jimgrok.petllama.network.effectiveContextLength
 import com.jimgrok.petllama.network.explain
@@ -42,7 +41,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
