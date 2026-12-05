@@ -74,6 +74,12 @@ interface ConversationDao {
     @Query("DELETE FROM messages WHERE conversationId = :conversationId AND id >= :fromId")
     suspend fun deleteMessagesFrom(conversationId: Long, fromId: Long)
 
+    @Query("DELETE FROM messages WHERE id IN (:ids)")
+    suspend fun deleteMessagesByIds(ids: List<Long>)
+
+    @Query("UPDATE messages SET omittedFromModel = 1 WHERE id IN (:ids)")
+    suspend fun markOmitted(ids: List<Long>)
+
     /** Removes the conversation and the messages that belong to it. */
     @Transaction
     suspend fun deleteConversation(conversation: ConversationEntity) {

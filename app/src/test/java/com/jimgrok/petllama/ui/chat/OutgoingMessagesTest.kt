@@ -27,16 +27,23 @@ class OutgoingMessagesTest {
     }
 
     @Test
-    fun toolBubblesAreNotSentBackToTheModel() {
+    fun toolResultsAreShortenedAndArgumentsAreLeftOut() {
+        val page = "A".repeat(2_000)
         val history = listOf(
             UiMessage(1, "user", "search cats"),
-            UiMessage(2, "tool", "found 3", toolName = "SearXNG / search", toolArgs = "{\"q\":\"cats\"}"),
+            UiMessage(2, "tool", page, toolName = "Fetch / fetch", toolArgs = "{\"url\":\"https://example.com\"}"),
             UiMessage(3, "assistant", "Three pages.")
         )
-        assertEquals(
-            listOf(Msg("user", "search cats"), Msg("assistant", "Three pages.")),
-            outgoingMessages(history, systemPrompt = "")
-        )
+        val msgs = outgoingMessages(history, systemPrompt = "")
+        assertEquals("user", msgs[0].role)
+        assertEquals("search cats", msgs[0].content)
+        assertEquals("user", msgs[1].role)
+        val note = msgs[1].content.orEmpty()
+        assertEquals(true, note.startsWith("Tool result from Fetch / fetch (shortened for context):"))
+        assertEquals(true, "characters left out" in note)
+        assertEquals(false, page in note)
+        assertEquals(false, "example.com" in note)
+        assertEquals(Msg("assistant", "Three pages."), msgs[2])
     }
 
     @Test

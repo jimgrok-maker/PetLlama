@@ -12,6 +12,7 @@ import com.jimgrok.petllama.data.McpServerEntity
 import com.jimgrok.petllama.data.MessageEntity
 import com.jimgrok.petllama.data.ServerEntity
 import com.jimgrok.petllama.network.ChatRequest
+import com.jimgrok.petllama.network.StreamEvent
 import com.jimgrok.petllama.network.CompletionStats
 import com.jimgrok.petllama.network.DEFAULT_MAX_TOOL_CALLS
 import com.jimgrok.petllama.network.ExposedTool
@@ -41,7 +42,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -53,7 +56,11 @@ data class UiMessage(
     val toolName: String? = null,
     val toolArgs: String? = null,
     val reasoning: String? = null,
-    val toolError: Boolean = false
+    val toolError: Boolean = false,
+    /** True after Compact: still shown, but not sent to the model. */
+    val omittedFromModel: Boolean = false,
+    /** The "Conversation compacted" card. Sent in place of older turns. */
+    val isSummary: Boolean = false
 )
 
 class ChatViewModel : ViewModel() {
@@ -85,7 +92,11 @@ class ChatViewModel : ViewModel() {
         val usedTokens: Int? = null,
         val contextSize: Int? = null,
         /** Shown when a reply stops because it used the tool-call limit. */
-        val toolNotice: String? = null
+        val toolNotice: String? = null,
+        /** Summarize older turns before the next send once the meter is near full. */
+        val autoCompact: Boolean = true,
+        /** True while the summary request is running. */
+        val compacting: Boolean = false
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -288,7 +299,9 @@ class ChatViewModel : ViewModel() {
                             toolName = m.toolName,
                             toolArgs = m.toolArgs,
                             reasoning = m.reasoning,
-                            toolError = m.toolError
+                            toolError = m.toolError,
+                            omittedFromModel = m.omittedFromModel,
+                            isSummary = m.isSummary
                         )
                     },
                     streaming = false,
@@ -362,6 +375,11 @@ class ChatViewModel : ViewModel() {
         saveChatParams()
     }
 
+    fun setAutoCompact(enabled: Boolean) {
+        _state.update { it.copy(autoCompact = enabled) }
+        saveChatParams()
+    }
+
     private fun loadChatParams() {
         val prefs = chatParamsPrefs() ?: return
         val storedMax = prefs.getInt(KEY_MAX_TOKENS, 0)
@@ -375,7 +393,8 @@ class ChatViewModel : ViewModel() {
                 maxTokens = storedMax.takeIf { it > 0 },
                 maxToolCalls = prefs.getInt(KEY_MAX_TOOL_CALLS, st.maxToolCalls).coerceIn(1, 100),
                 systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, st.systemPrompt) ?: st.systemPrompt,
-                reasoningLevel = savedReasoning
+                reasoningLevel = savedReasoning,
+                autoCompact = prefs.getBoolean(KEY_AUTO_COMPACT, true)
             )
         }
     }
@@ -390,6 +409,7 @@ class ChatViewModel : ViewModel() {
             .putInt(KEY_MAX_TOOL_CALLS, st.maxToolCalls)
             .putString(KEY_SYSTEM_PROMPT, st.systemPrompt)
             .putString(KEY_REASONING, st.reasoningLevel)
+            .putBoolean(KEY_AUTO_COMPACT, st.autoCompact)
             .apply()
     }
 
@@ -402,39 +422,47 @@ class ChatViewModel : ViewModel() {
 
     /** Drops this user message and everything after it, then sends the edited text. */
     fun editAndResend(messageId: Long, newText: String) {
-        if (newText.isBlank() || _state.value.streaming) return
+        if (newText.isBlank() || _state.value.streaming || _state.value.compacting) return
         val convId = _state.value.activeConversationId ?: return
+        val idx = _state.value.messages.indexOfFirst { it.id == messageId }
+        if (idx < 0) return
+        val dropIds = _state.value.messages.drop(idx).map { it.id }.filter { it >= 0 }
         _state.update { st ->
             st.copy(
                 streaming = true,
                 error = null,
                 toolNotice = null,
-                messages = st.messages.filter { it.id < messageId }
+                messages = st.messages.take(idx)
             )
         }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { Db.conversations.deleteMessagesFrom(convId, messageId) }
+            withContext(Dispatchers.IO) {
+                if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
+            }
             launchSendJob(newText, reuseExistingUser = false, presetConvId = convId)
         }
     }
 
     /** Deletes the reply after the last user message and asks the model again. */
     fun regenerate() {
-        if (_state.value.streaming) return
+        if (_state.value.streaming || _state.value.compacting) return
         val messages = _state.value.messages
-        val lastUser = messages.lastOrNull { it.role == "user" && it.id >= 0 } ?: return
+        val lastUserIdx = messages.indexOfLast { it.role == "user" && it.id >= 0 && !it.isSummary }
+        if (lastUserIdx < 0) return
         val convId = _state.value.activeConversationId ?: return
+        val lastUser = messages[lastUserIdx]
+        val dropIds = messages.drop(lastUserIdx + 1).map { it.id }.filter { it >= 0 }
         _state.update { st ->
             st.copy(
                 streaming = true,
                 error = null,
                 toolNotice = null,
-                messages = st.messages.filter { it.id <= lastUser.id }
+                messages = st.messages.take(lastUserIdx + 1)
             )
         }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                Db.conversations.deleteMessagesFrom(convId, lastUser.id + 1)
+                if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
             }
             launchSendJob(lastUser.content, reuseExistingUser = true, presetConvId = convId)
         }
@@ -580,15 +608,131 @@ class ChatViewModel : ViewModel() {
     }
 
     fun send(text: String) {
-        if (text.isBlank() || _state.value.streaming) return
-        _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
-        launchSendJob(text, reuseExistingUser = false, presetConvId = _state.value.activeConversationId)
+        if (text.isBlank() || _state.value.streaming || _state.value.compacting) return
+        val auto = needsAutoCompact(_state.value)
+        if (!auto) {
+            _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
+        }
+        launchSendJob(
+            text,
+            reuseExistingUser = false,
+            presetConvId = _state.value.activeConversationId,
+            autoCompactFirst = auto
+        )
+    }
+
+    /** Summarize older turns. Disabled while a reply or another compact is running. */
+    fun compact() {
+        if (_state.value.streaming || _state.value.compacting) return
+        if (messagesToOmit(_state.value.messages).isEmpty()) {
+            _state.update { it.copy(toolNotice = "Nothing older to compact yet.") }
+            return
+        }
+        stopAllowedAtElapsedMs = SystemClock.elapsedRealtime() + 300L
+        streamJob?.cancel()
+        streamJob = generationScope.launch { compactConversation() }
+    }
+
+    private fun needsAutoCompact(state: UiState): Boolean =
+        state.autoCompact &&
+            shouldAutoCompact(state.usedTokens, state.contextSize, enabled = true) &&
+            messagesToOmit(state.messages).isNotEmpty()
+
+    /**
+     * Asks the current model for a summary, then marks older rows as omitted
+     * and inserts one summary card ahead of the last couple of turns.
+     * Returns false when there is nothing to compact or the summary fails.
+     */
+    private suspend fun compactConversation(): Boolean {
+        val s = _state.value
+        val server = s.server
+        if (server == null) {
+            _state.update { it.copy(compacting = false, streaming = false, error = "Pick a server first.") }
+            return false
+        }
+        val model = s.selectedModel.ifEmpty { s.models.firstOrNull()?.id }
+        if (model == null) {
+            _state.update { it.copy(compacting = false, streaming = false, error = "No model loaded on this server.") }
+            return false
+        }
+        val omit = messagesToOmit(s.messages)
+        if (omit.isEmpty()) {
+            _state.update { it.copy(compacting = false, toolNotice = "Nothing older to compact yet.") }
+            return false
+        }
+        val convId = s.activeConversationId
+        if (convId == null) {
+            _state.update { it.copy(compacting = false, streaming = false) }
+            return false
+        }
+        _state.update { it.copy(compacting = true, error = null) }
+        try {
+            val choice = summaryReasoningChoice(s.reasoningChoices)
+            val request = ChatRequest(
+                model = model,
+                messages = summaryRequestMessages(outgoingMessages(s.messages, s.systemPrompt, limit = 40)),
+                stream = true,
+                temperature = 0.2f,
+                topP = s.topP,
+                maxTokens = null
+            ).withReasoning(choice)
+            val summaryText = StringBuilder()
+            LlamaClient(server).streamChat(request).collect { event ->
+                if (event is StreamEvent.Content) summaryText.append(event.text)
+            }
+            val summary = summaryText.toString().trim()
+            if (summary.isBlank()) {
+                _state.update {
+                    it.copy(
+                        compacting = false,
+                        streaming = false,
+                        error = "The model returned an empty summary, so the chat was left as it is."
+                    )
+                }
+                return false
+            }
+            val body = SUMMARY_PREFIX + summary
+            val omitSet = omit.toSet()
+            val newId = withContext(Dispatchers.IO) {
+                val rows = Db.conversations.messagesFor(convId)
+                val firstKeep = rows.firstOrNull { it.id !in omitSet && !it.omittedFromModel }
+                val at = (firstKeep?.createdAt ?: System.currentTimeMillis()) - 1
+                Db.conversations.markOmitted(omit)
+                Db.conversations.insertMessage(
+                    MessageEntity(
+                        conversationId = convId,
+                        role = "user",
+                        content = body,
+                        createdAt = at,
+                        isSummary = true
+                    )
+                )
+            }
+            _state.update { st ->
+                val marked = st.messages.map { msg ->
+                    if (msg.id in omitSet) msg.copy(omittedFromModel = true) else msg
+                }
+                val card = UiMessage(id = newId, role = "user", content = body, isSummary = true)
+                val idx = marked.indexOfFirst { !it.omittedFromModel && !it.isSummary }
+                val next = marked.toMutableList()
+                if (idx < 0) next += card else next.add(idx, card)
+                st.copy(messages = next, compacting = false)
+            }
+            return true
+        } catch (e: CancellationException) {
+            _state.update { it.copy(compacting = false, streaming = false) }
+            throw e
+        } catch (e: Exception) {
+            _state.update { it.copy(compacting = false, streaming = false, error = e.toUserMessage()) }
+            return false
+        }
     }
 
     private fun launchSendJob(
         text: String,
         reuseExistingUser: Boolean,
-        presetConvId: Long?
+        presetConvId: Long?,
+        autoCompactFirst: Boolean = false
     ) {
         val s = _state.value
         val server = s.server
@@ -605,6 +749,12 @@ class ChatViewModel : ViewModel() {
         stopAllowedAtElapsedMs = SystemClock.elapsedRealtime() + 300L
         streamJob?.cancel()
         streamJob = generationScope.launch {
+            if (autoCompactFirst) {
+                _state.update { it.copy(streaming = false, compacting = true) }
+                val ok = compactConversation()
+                if (!ok || !isActive) return@launch
+                _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
+            }
             val convId = presetConvId ?: withContext(Dispatchers.IO) {
                 val id = Db.conversations.insert(
                     ConversationEntity(serverId = server.id, model = model)
@@ -775,23 +925,6 @@ class ChatViewModel : ViewModel() {
         const val KEY_MAX_TOOL_CALLS = "max_tool_calls"
         const val KEY_SYSTEM_PROMPT = "system_prompt"
         const val KEY_REASONING = "reasoning_level"
+        const val KEY_AUTO_COMPACT = "auto_compact"
     }
-}
-
-/**
- * Messages to send to the model. [history] already includes the new user row.
- * Streaming placeholders (negative ids), tool bubbles, and blank reasoning-only
- * rows are left out. The user text is not added again.
- */
-internal fun outgoingMessages(
-    history: List<UiMessage>,
-    systemPrompt: String,
-    limit: Int = 20
-): List<Msg> {
-    val msgs = ArrayList<Msg>(history.size + 1)
-    if (systemPrompt.isNotBlank()) msgs += Msg("system", systemPrompt)
-    history.filter { it.id >= 0 && it.role != "tool" && it.content.isNotBlank() }.takeLast(limit).forEach {
-        msgs += Msg(it.role, it.content)
-    }
-    return msgs
 }

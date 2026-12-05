@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
@@ -68,6 +70,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -236,6 +240,21 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { vm.compact() },
+                            enabled = !state.streaming &&
+                                (state.compacting || messagesToOmit(state.messages).isNotEmpty())
+                        ) {
+                            if (state.compacting) {
+                                CircularProgressIndicator(
+                                    color = PetLlamaColors.Amber,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(Icons.Default.Compress, contentDescription = "Compact conversation")
+                            }
+                        }
                         IconButton(onClick = onOpenMcp) {
                             Icon(Icons.Default.Extension, contentDescription = "MCP servers")
                         }
@@ -272,7 +291,7 @@ fun ChatScreen(
             ChatComposerBar(
                 input = input,
                 onInputChange = { input = it },
-                streaming = state.streaming,
+                streaming = state.streaming || state.compacting,
                 onSend = {
                     vm.send(input)
                     input = ""
@@ -297,6 +316,26 @@ fun ChatScreen(
                     isError = true,
                     onDismiss = { vm.clearError() }
                 )
+            }
+            if (state.compacting) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        color = PetLlamaColors.Amber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "Compacting the earlier conversation…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PetLlamaColors.TextSecondary,
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
             }
             state.toolNotice?.let { notice ->
                 NoticeBanner(
@@ -324,7 +363,11 @@ fun ChatScreen(
                 ) {
                     items(state.messages, key = { it.id }) { msg ->
                         Box(modifier = Modifier.fillMaxWidth()) {
-                            if (msg.role == "tool") {
+                            if (msg.isSummary) {
+                                CompactSummaryCard(msg.content)
+                            } else if (msg.omittedFromModel) {
+                                EarlierMessage(msg, markwon)
+                            } else if (msg.role == "tool") {
                                 ToolTraceBubble(
                                     name = msg.toolName ?: "Tool",
                                     arguments = msg.toolArgs,
@@ -355,13 +398,13 @@ fun ChatScreen(
                                         menuMessageId = null
                                     }
                                 )
-                                if (msg.role == "user" && !state.streaming) {
+                                if (msg.role == "user" && !msg.isSummary && !state.streaming && !state.compacting) {
                                     DropdownMenuItem(
                                         text = { Text("Edit and resend", color = PetLlamaColors.TextPrimary) },
                                         onClick = { editing = msg; menuMessageId = null }
                                     )
                                 }
-                                if (msg.role == "assistant" && msg.id == lastAssistantId && !state.streaming) {
+                                if (msg.role == "assistant" && msg.id == lastAssistantId && !state.streaming && !state.compacting) {
                                     DropdownMenuItem(
                                         text = { Text("Regenerate", color = PetLlamaColors.TextPrimary) },
                                         onClick = { vm.regenerate(); menuMessageId = null }
@@ -425,10 +468,12 @@ fun ChatScreen(
             systemPrompt = state.systemPrompt,
             reasoningLevel = state.reasoningLevel,
             reasoningChoices = state.reasoningChoices,
+            autoCompact = state.autoCompact,
             onTemperature = vm::setTemperature,
             onTopP = vm::setTopP,
             onMaxTokens = vm::setMaxTokens,
             onReasoningLevel = vm::setReasoningLevel,
+            onAutoCompact = vm::setAutoCompact,
             onMaxToolCalls = vm::setMaxToolCalls,
             onSystemPrompt = vm::setSystemPrompt,
             onDismiss = { showParams = false }
@@ -1023,6 +1068,94 @@ private fun ThinkingBlock(text: String, active: Boolean) {
 }
 
 @Composable
+private fun CompactSummaryCard(content: String) {
+    var open by remember { mutableStateOf(false) }
+    val body = content.removePrefix(SUMMARY_PREFIX).trim()
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = PetLlamaColors.SurfaceCard,
+        border = BorderStroke(1.dp, PetLlamaColors.Amber.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { open = !open }
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Compress,
+                    contentDescription = null,
+                    tint = PetLlamaColors.Amber,
+                    modifier = Modifier.padding(end = 8.dp).size(16.dp)
+                )
+                Text(
+                    "Conversation compacted",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PetLlamaColors.TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (open) "Hide summary" else "Show summary",
+                    tint = PetLlamaColors.TextMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                "Older messages stay above, greyed out, and are not sent again.",
+                style = MaterialTheme.typography.bodySmall,
+                color = PetLlamaColors.TextMuted,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            AnimatedVisibility(visible = open) {
+                Text(
+                    body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PetLlamaColors.TextSecondary,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EarlierMessage(msg: UiMessage, markwon: Markwon?) {
+    var open by remember(msg.id) { mutableStateOf(false) }
+    val label = when {
+        msg.role == "user" -> "You"
+        msg.role == "tool" -> msg.toolName ?: "Tool"
+        else -> "Assistant"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(0.5f)
+            .clickable { open = !open }
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = PetLlamaColors.TextMuted)
+        if (open && msg.role != "tool") {
+            MessageBubble(
+                role = msg.role,
+                content = msg.content,
+                reasoning = msg.reasoning,
+                isStreaming = false,
+                markwon = markwon,
+                onLongClick = {}
+            )
+        } else {
+            Text(
+                msg.content,
+                style = MaterialTheme.typography.bodySmall,
+                color = PetLlamaColors.TextMuted,
+                maxLines = if (open) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun MarkdownAnswer(markdown: String, color: Color, sharedMarkwon: Markwon? = null) {
     val blocks = remember(markdown) { splitFencedCode(markdown) }
     val context = LocalContext.current
@@ -1148,10 +1281,12 @@ fun ParamsSheet(
     systemPrompt: String,
     reasoningLevel: String,
     reasoningChoices: List<ReasoningChoice>,
+    autoCompact: Boolean,
     onTemperature: (Float) -> Unit,
     onTopP: (Float) -> Unit,
     onMaxTokens: (Int?) -> Unit,
     onReasoningLevel: (String) -> Unit,
+    onAutoCompact: (Boolean) -> Unit,
     onMaxToolCalls: (Int) -> Unit,
     onSystemPrompt: (String) -> Unit,
     onDismiss: () -> Unit
@@ -1162,6 +1297,7 @@ fun ParamsSheet(
     var maxTools by remember { mutableStateOf(maxToolCalls.toString()) }
     var sys by remember { mutableStateOf(systemPrompt) }
     var reasoning by remember(reasoningLevel) { mutableStateOf(reasoningLevel) }
+    var auto by remember(autoCompact) { mutableStateOf(autoCompact) }
     var reasoningMenu by remember { mutableStateOf(false) }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1212,6 +1348,29 @@ fun ParamsSheet(
                         }
                     }
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Auto-compact", style = MaterialTheme.typography.bodyMedium, color = PetLlamaColors.TextSecondary)
+                    Text(
+                        "When the context meter passes about 85%, summarize older messages before the next send.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PetLlamaColors.TextMuted
+                    )
+                }
+                Switch(
+                    checked = auto,
+                    onCheckedChange = { auto = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PetLlamaColors.Amber,
+                        checkedTrackColor = PetLlamaColors.Amber.copy(alpha = 0.45f)
+                    )
+                )
             }
 
             Row(
@@ -1294,6 +1453,7 @@ fun ParamsSheet(
                     onMaxToolCalls(maxTools.toIntOrNull()?.takeIf { it > 0 } ?: maxToolCalls)
                     onSystemPrompt(sys)
                     onReasoningLevel(reasoning)
+                    onAutoCompact(auto)
                     onDismiss()
                 },
                 shape = RoundedCornerShape(14.dp),

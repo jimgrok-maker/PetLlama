@@ -225,6 +225,7 @@ suspend fun runToolLoop(
                 )
             )
             messages += Msg(role = "tool", content = text, toolCallId = call.id)
+            shrinkOlderToolResults(messages)
         }
         executed += batch.size
     }
