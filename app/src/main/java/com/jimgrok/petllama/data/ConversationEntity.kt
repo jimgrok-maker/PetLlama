@@ -30,7 +30,13 @@ data class MessageEntity(
     /** Model reasoning, from reasoning_content or think tags. Not sent back as the answer. */
     val reasoning: String? = null,
     @ColumnInfo(defaultValue = "0")
-    val toolError: Boolean = false
+    val toolError: Boolean = false,
+    /** Compacted rows stay in the chat but are not sent again. */
+    @ColumnInfo(defaultValue = "0")
+    val omittedFromModel: Boolean = false,
+    /** The summary card that replaces older turns in the model request. */
+    @ColumnInfo(defaultValue = "0")
+    val isSummary: Boolean = false
 )
 
 data class ConversationWithMessages(

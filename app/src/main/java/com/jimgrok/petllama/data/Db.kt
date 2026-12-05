@@ -45,10 +45,18 @@ object Db {
         }
     }
 
+    /** Marks which messages Compact hid from the model, and which row is the summary. */
+    private val MIGRATION_4_5 = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `messages` ADD COLUMN `omittedFromModel` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `messages` ADD COLUMN `isSummary` INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
     fun init(context: Context) {
         if (this::db.isInitialized) return
         db = Room.databaseBuilder(context, PetLlamaDatabase::class.java, "petllama.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .fallbackToDestructiveMigration()
             .build()
     }

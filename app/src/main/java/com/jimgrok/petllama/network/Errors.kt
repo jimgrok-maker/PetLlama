@@ -18,10 +18,31 @@ fun Throwable.toUserMessage(): String {
     val detail = explain()
     val lower = detail.lowercase()
     return when {
+        isContextLengthError(lower) ->
+            "This chat is longer than the model can hold. Tap Compact, or leave Auto-compact on, and try again. ($detail)"
         "connection abort" in lower || "econnaborted" in lower || "connection reset" in lower ->
             "The connection dropped while the model was still working. Messages and tool results above were kept. ($detail)"
         else -> detail
     }
+}
+
+/** True when the server rejected the request because the prompt does not fit. */
+internal fun isContextLengthError(text: String): Boolean {
+    val lower = text.lowercase()
+    return listOf(
+        "context length",
+        "context window",
+        "maximum context",
+        "n_ctx",
+        "too many tokens",
+        "prompt is too long",
+        "exceeds the context",
+        "exceed_context",
+        "context_length_exceeded",
+        "input is too long",
+        "request too large",
+        "available context"
+    ).any { it in lower }
 }
 
 internal fun isTransientNetworkError(error: Throwable): Boolean {
