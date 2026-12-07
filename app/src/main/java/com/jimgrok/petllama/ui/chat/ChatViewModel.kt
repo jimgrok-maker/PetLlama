@@ -1,6 +1,7 @@
 package com.jimgrok.petllama.ui.chat
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,6 +13,9 @@ import com.jimgrok.petllama.data.McpServerEntity
 import com.jimgrok.petllama.data.MessageEntity
 import com.jimgrok.petllama.data.ServerEntity
 import com.jimgrok.petllama.network.ChatRequest
+import com.jimgrok.petllama.network.KeyValueStore
+import com.jimgrok.petllama.network.SamplingPreset
+import com.jimgrok.petllama.network.StoredChatParams
 import com.jimgrok.petllama.network.StreamEvent
 import com.jimgrok.petllama.network.CompletionStats
 import com.jimgrok.petllama.network.DEFAULT_MAX_TOOL_CALLS
@@ -21,6 +25,7 @@ import com.jimgrok.petllama.network.LlamaClient
 import com.jimgrok.petllama.network.McpClient
 import com.jimgrok.petllama.network.McpTool
 import com.jimgrok.petllama.network.ModelInfo
+import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ToolCatalog
 import com.jimgrok.petllama.network.effectiveContextLength
 import com.jimgrok.petllama.network.explain
@@ -28,8 +33,11 @@ import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.parseContextSize
 import com.jimgrok.petllama.network.pickModelContextLength
 import com.jimgrok.petllama.network.reasoningChoicesFromProps
-import com.jimgrok.petllama.network.withReasoning
+import com.jimgrok.petllama.network.resolveChatParams
 import com.jimgrok.petllama.network.runToolLoop
+import com.jimgrok.petllama.network.samplingFieldsFor
+import com.jimgrok.petllama.network.saveChatParams
+import com.jimgrok.petllama.network.withReasoning
 import com.jimgrok.petllama.network.toUserMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -73,8 +81,13 @@ class ChatViewModel : ViewModel() {
         val conversations: List<ConversationEntity> = emptyList(),
         val activeConversationId: Long? = null,
         // params
-        val temperature: Float = 0.7f,
+        val samplingPreset: String = SamplingPreset.Qwen4Thinking.id,
+        val temperature: Float = 1.0f,
         val topP: Float = 0.95f,
+        val topK: Int = 20,
+        val minP: Float = 0.0f,
+        val presencePenalty: Float = 0.0f,
+        val preserveThinking: Boolean = false,
         /** Null means Auto: the request omits max_tokens so reasoning models are not cut off. */
         val maxTokens: Int? = null,
         val maxToolCalls: Int = DEFAULT_MAX_TOOL_CALLS,
@@ -121,10 +134,6 @@ class ChatViewModel : ViewModel() {
     private var cachedPropsJson: String? = null
     private var cachedPropsServerId: Long? = null
     private val reasoningByModel = mutableMapOf<String, List<ReasoningChoice>>()
-
-    init {
-        loadChatParams()
-    }
 
     fun init(serverId: Long) {
         // The screen calls this again after rotation or returning from ServersScreen.
@@ -174,6 +183,7 @@ class ChatViewModel : ViewModel() {
                         error = if (s.error?.startsWith("Failed to load models") == true) null else s.error
                     )
                 }
+                restoreParamsForSelection()
                 publishContext()
                 applyReasoningForCurrentModel()
             } catch (e: CancellationException) {
@@ -216,6 +226,7 @@ class ChatViewModel : ViewModel() {
 
     fun selectModel(id: String) {
         _state.update { it.copy(selectedModel = id, error = null) }
+        restoreParamsForSelection()
         publishContext()
         applyReasoningForCurrentModel()
     }
@@ -244,7 +255,7 @@ class ChatViewModel : ViewModel() {
         val supported = choices.any { it.id == current }
         val level = if (supported) current else ReasoningChoice.Default.id
         _state.update { it.copy(reasoningChoices = choices, reasoningLevel = level) }
-        if (!supported) saveChatParams()
+        if (!supported) persistChatParams()
     }
 
     private fun reasoningKey(serverId: Long, modelId: String) = "$serverId|$modelId"
@@ -339,80 +350,61 @@ class ChatViewModel : ViewModel() {
         }
     }
 
-    fun setTemperature(v: Float) {
-        _state.update { it.copy(temperature = v) }
-        saveChatParams()
-    }
-
-    fun setTopP(v: Float) {
-        _state.update { it.copy(topP = v) }
-        saveChatParams()
-    }
-
-    /** Zero or negative means Auto, so the request leaves max_tokens off. */
-    fun setMaxTokens(v: Int?) {
-        _state.update { it.copy(maxTokens = v?.takeIf { n -> n > 0 }) }
-        saveChatParams()
-    }
-
-    fun setMaxToolCalls(v: Int) {
-        _state.update { it.copy(maxToolCalls = v.coerceIn(1, 100)) }
-        saveChatParams()
-    }
-
     fun clearToolNotice() = _state.update { it.copy(toolNotice = null) }
 
-    fun setSystemPrompt(v: String) {
-        _state.update { it.copy(systemPrompt = v) }
-        saveChatParams()
+    /** Writes the sheet in one step so the preset and the reasoning level stay together. */
+    fun applyChatSettings(params: StoredChatParams) {
+        val choice = _state.value.reasoningChoices.firstOrNull { it.id == params.reasoningLevel }
+        applyStored(
+            params.copy(
+                reasoningLevel = choice?.id ?: ReasoningChoice.Default.id,
+                maxTokens = params.maxTokens?.takeIf { it > 0 },
+                maxToolCalls = params.maxToolCalls.coerceIn(1, 100)
+            )
+        )
+        persistChatParams()
     }
 
-    fun setReasoningLevel(id: String) {
-        val choice = _state.value.reasoningChoices.firstOrNull { it.id == id } ?: ReasoningChoice.Default
-        _state.update { it.copy(reasoningLevel = choice.id) }
-        saveChatParams()
+    private fun restoreParamsForSelection() {
+        val st = _state.value
+        val url = st.server?.url?.trim().orEmpty()
+        val model = st.selectedModel
+        if (url.isBlank() || model.isBlank()) return
+        val store = chatStore() ?: return
+        val resolved = resolveChatParams(store, url, model)
+        applyStored(resolved.params)
+        if (resolved.migratedFromLegacy) persistChatParams()
     }
 
-    fun setAutoCompact(enabled: Boolean) {
-        _state.update { it.copy(autoCompact = enabled) }
-        saveChatParams()
-    }
-
-    private fun loadChatParams() {
-        val prefs = chatParamsPrefs() ?: return
-        val storedMax = prefs.getInt(KEY_MAX_TOKENS, 0)
-        val savedReasoning = prefs.getString(KEY_REASONING, ReasoningChoice.Default.id)
-            ?.ifBlank { ReasoningChoice.Default.id }
-            ?: ReasoningChoice.Default.id
-        _state.update { st ->
-            st.copy(
-                temperature = prefs.getFloat(KEY_TEMPERATURE, st.temperature),
-                topP = prefs.getFloat(KEY_TOP_P, st.topP),
-                maxTokens = storedMax.takeIf { it > 0 },
-                maxToolCalls = prefs.getInt(KEY_MAX_TOOL_CALLS, st.maxToolCalls).coerceIn(1, 100),
-                systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, st.systemPrompt) ?: st.systemPrompt,
-                reasoningLevel = savedReasoning,
-                autoCompact = prefs.getBoolean(KEY_AUTO_COMPACT, true)
+    private fun applyStored(params: StoredChatParams) {
+        _state.update {
+            it.copy(
+                samplingPreset = params.preset.id,
+                temperature = params.temperature,
+                topP = params.topP,
+                topK = params.topK,
+                minP = params.minP,
+                presencePenalty = params.presencePenalty,
+                maxTokens = params.maxTokens,
+                maxToolCalls = params.maxToolCalls,
+                systemPrompt = params.systemPrompt,
+                reasoningLevel = params.reasoningLevel,
+                autoCompact = params.autoCompact,
+                preserveThinking = params.preserveThinking
             )
         }
     }
 
-    private fun saveChatParams() {
-        val prefs = chatParamsPrefs() ?: return
+    private fun persistChatParams() {
         val st = _state.value
-        prefs.edit()
-            .putFloat(KEY_TEMPERATURE, st.temperature)
-            .putFloat(KEY_TOP_P, st.topP)
-            .putInt(KEY_MAX_TOKENS, st.maxTokens ?: 0)
-            .putInt(KEY_MAX_TOOL_CALLS, st.maxToolCalls)
-            .putString(KEY_SYSTEM_PROMPT, st.systemPrompt)
-            .putString(KEY_REASONING, st.reasoningLevel)
-            .putBoolean(KEY_AUTO_COMPACT, st.autoCompact)
-            .apply()
+        val url = st.server?.url ?: return
+        val model = st.selectedModel
+        val store = chatStore() ?: return
+        saveChatParams(store, url, model, st.toStored())
     }
 
-    private fun chatParamsPrefs() = runCatching {
-        PetLlamaApp.app.getSharedPreferences(CHAT_PARAMS_PREFS, Context.MODE_PRIVATE)
+    private fun chatStore(): KeyValueStore? = runCatching {
+        PrefsStore(PetLlamaApp.app.getSharedPreferences(CHAT_PARAMS_PREFS, Context.MODE_PRIVATE))
     }.getOrNull()
 
     fun setToolsEnabled(enabled: Boolean) = _state.update { it.copy(toolsEnabled = enabled) }
@@ -675,7 +667,8 @@ class ChatViewModel : ViewModel() {
                         limit = 40,
                         contextTokens = s.contextSize,
                         promptTokens = s.usedTokens,
-                        maxTokens = s.maxTokens
+                        maxTokens = s.maxTokens,
+                        preserveThinking = s.preserveThinking
                     )
                 ),
                 stream = true,
@@ -790,7 +783,8 @@ class ChatViewModel : ViewModel() {
                 s.systemPrompt,
                 contextTokens = s.contextSize,
                 promptTokens = s.usedTokens,
-                maxTokens = s.maxTokens
+                maxTokens = s.maxTokens,
+                preserveThinking = s.preserveThinking
             ).toMutableList()
             val client = LlamaClient(server)
             val sessions = mutableMapOf<Long, McpClient>()
@@ -805,19 +799,7 @@ class ChatViewModel : ViewModel() {
                 val loop = runToolLoop(
                     llama = client,
                     messages = messages,
-                    buildRequest = { msgs, tools ->
-                        val choice = s.reasoningChoices.firstOrNull { it.id == s.reasoningLevel }
-                            ?: ReasoningChoice.Default
-                        ChatRequest(
-                            model = model,
-                            messages = msgs,
-                            stream = true,
-                            temperature = s.temperature,
-                            topP = s.topP,
-                            maxTokens = s.maxTokens,
-                            tools = tools
-                        ).withReasoning(choice)
-                    },
+                    buildRequest = { msgs, tools -> buildChatRequest(model, msgs, tools, s) },
                     maxToolCalls = s.maxToolCalls,
                     contextTokens = s.contextSize,
                     maxTokens = s.maxTokens,
@@ -933,14 +915,69 @@ class ChatViewModel : ViewModel() {
         }
     }
 
+    private fun buildChatRequest(
+        model: String,
+        messages: List<Msg>,
+        tools: List<com.jimgrok.petllama.network.ToolSpec>?,
+        state: UiState
+    ): ChatRequest {
+        val fields = samplingFieldsFor(
+            SamplingPreset.fromId(state.samplingPreset),
+            state.temperature,
+            state.topP,
+            state.topK,
+            state.minP,
+            state.presencePenalty
+        )
+        val choice = state.reasoningChoices.firstOrNull { it.id == state.reasoningLevel }
+            ?: ReasoningChoice.Default
+        return ChatRequest(
+            model = model,
+            messages = messages,
+            stream = true,
+            temperature = fields.temperature,
+            topP = fields.topP,
+            topK = fields.topK,
+            minP = fields.minP,
+            presencePenalty = fields.presencePenalty,
+            maxTokens = state.maxTokens,
+            tools = tools
+        ).withReasoning(choice, preserveThinking = state.preserveThinking)
+    }
+
     private companion object {
         const val CHAT_PARAMS_PREFS = "petllama_chat_params"
-        const val KEY_TEMPERATURE = "temperature"
-        const val KEY_TOP_P = "top_p"
-        const val KEY_MAX_TOKENS = "max_tokens"
-        const val KEY_MAX_TOOL_CALLS = "max_tool_calls"
-        const val KEY_SYSTEM_PROMPT = "system_prompt"
-        const val KEY_REASONING = "reasoning_level"
-        const val KEY_AUTO_COMPACT = "auto_compact"
+    }
+}
+
+private fun ChatViewModel.UiState.toStored() = StoredChatParams(
+    preset = SamplingPreset.fromId(samplingPreset),
+    temperature = temperature,
+    topP = topP,
+    topK = topK,
+    minP = minP,
+    presencePenalty = presencePenalty,
+    maxTokens = maxTokens,
+    maxToolCalls = maxToolCalls,
+    systemPrompt = systemPrompt,
+    reasoningLevel = reasoningLevel,
+    autoCompact = autoCompact,
+    preserveThinking = preserveThinking
+)
+
+private class PrefsStore(private val prefs: SharedPreferences) : KeyValueStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun getFloat(key: String, default: Float): Float =
+        if (prefs.contains(key)) prefs.getFloat(key, default) else default
+    override fun getInt(key: String, default: Int): Int =
+        if (prefs.contains(key)) prefs.getInt(key, default) else default
+    override fun getBoolean(key: String, default: Boolean): Boolean =
+        if (prefs.contains(key)) prefs.getBoolean(key, default) else default
+    override fun contains(key: String): Boolean = prefs.contains(key)
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+    override fun putBoolean(key: String, value: Boolean) {
+        prefs.edit().putBoolean(key, value).apply()
     }
 }
