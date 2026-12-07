@@ -3,28 +3,13 @@
   PetLlama talks to a user-supplied llama.cpp server, typically on a
   home LAN or a Tailscale tailnet, which is usually plain HTTP.
 
-  Android's <domain> element matches hostnames, not IP CIDR ranges, so
-  private networks are exempted via <pin-set> with <ip> elements, which
-  are matched against the literal IP address of the connection:
-    - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16  (RFC 1918 LAN)
-    - 127.0.0.0/8                                 (loopback, emulator)
-    - 169.254.0.0/16                             (link-local)
-    - 100.64.0.0/10                              (CGNAT, includes Tailscale)
-
-  Everything else keeps the platform default: cleartext blocked.
+  Android's network security config cannot exempt IP CIDR ranges:
+  <domain> matches hostnames only, and <pin-set> is for certificate
+  pinning, not cleartext exemption. Since the app only ever connects
+  to a user-configured endpoint, cleartext is permitted globally here.
+  If the app ever adds internet-facing HTTPS APIs, tighten this with
+  per-domain <domain-config> entries.
 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-
-    <domain-config cleartextTrafficPermitted="true">
-        <pin-set expiration="2099-01-01">
-            <ip>10.0.0.0/8</ip>
-            <ip>172.16.0.0/12</ip>
-            <ip>192.168.0.0/16</ip>
-            <ip>127.0.0.0/8</ip>
-            <ip>::1</ip>
-            <ip>169.254.0.0/16</ip>
-            <ip>100.64.0.0/10</ip>
-        </pin-set>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>
