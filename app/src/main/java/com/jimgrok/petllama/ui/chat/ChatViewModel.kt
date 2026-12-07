@@ -668,7 +668,16 @@ class ChatViewModel : ViewModel() {
             val choice = summaryReasoningChoice(s.reasoningChoices)
             val request = ChatRequest(
                 model = model,
-                messages = summaryRequestMessages(outgoingMessages(s.messages, s.systemPrompt, limit = 40)),
+                messages = summaryRequestMessages(
+                    outgoingMessages(
+                        s.messages,
+                        s.systemPrompt,
+                        limit = 40,
+                        contextTokens = s.contextSize,
+                        promptTokens = s.usedTokens,
+                        maxTokens = s.maxTokens
+                    )
+                ),
                 stream = true,
                 temperature = 0.2f,
                 topP = s.topP,
@@ -776,7 +785,13 @@ class ChatViewModel : ViewModel() {
                 }
             }
 
-            val messages = outgoingMessages(_state.value.messages, s.systemPrompt).toMutableList()
+            val messages = outgoingMessages(
+                _state.value.messages,
+                s.systemPrompt,
+                contextTokens = s.contextSize,
+                promptTokens = s.usedTokens,
+                maxTokens = s.maxTokens
+            ).toMutableList()
             val client = LlamaClient(server)
             val sessions = mutableMapOf<Long, McpClient>()
             var toolBubbleId: Long? = null
@@ -804,6 +819,9 @@ class ChatViewModel : ViewModel() {
                         ).withReasoning(choice)
                     },
                     maxToolCalls = s.maxToolCalls,
+                    contextTokens = s.contextSize,
+                    maxTokens = s.maxTokens,
+                    promptTokens = s.usedTokens,
                     catalog = catalog,
                     callTool = { exposed: ExposedTool, args: String ->
                         val mcp = sessions.getOrPut(exposed.server.id) { McpClient(exposed.server) }
