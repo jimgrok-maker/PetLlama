@@ -72,14 +72,17 @@ data class LoopResult(val hitToolLimit: Boolean)
 /** How many tool calls one reply may run before it stops and says so. */
 internal const val DEFAULT_MAX_TOOL_CALLS = 25
 
-private const val MAX_TOOL_RESULT_CHARS = 4_000
-
 /**
  * Talks to llama-server, and when the model asks for a tool, runs it on the
  * matching MCP server and sends the result back. Stops after [maxToolCalls]
  * tool calls, then asks once more with tools turned off so there is a final answer.
  * If the server does not parse Qwen's `<tool_call>` XML, those blocks are read
  * from the answer, or from reasoning when the answer is empty, and run as calls.
+ *
+ * [contextTokens] is the detected context length. [promptTokens] is the meter's
+ * latest count, used until this round reports its own. [maxTokens] is the reply
+ * reserve; null means Auto. Together they size the latest tool result. Unknown
+ * context keeps the 4,000-character cap.
  */
 suspend fun runToolLoop(
     llama: LlamaClient,
@@ -88,6 +91,9 @@ suspend fun runToolLoop(
     catalog: ToolCatalog?,
     callTool: suspend (ExposedTool, String) -> McpCallResult,
     maxToolCalls: Int = DEFAULT_MAX_TOOL_CALLS,
+    contextTokens: Int? = null,
+    maxTokens: Int? = null,
+    promptTokens: Int? = null,
     onContent: (String) -> Unit,
     onContentRevised: (String) -> Unit = {},
     onMetrics: (CompletionStats) -> Unit = {},
@@ -100,6 +106,7 @@ suspend fun runToolLoop(
     val limit = maxToolCalls.coerceAtLeast(1)
     var executed = 0
     var truncatedByLimit = false
+    var meteredPrompt = promptTokens?.takeIf { it > 0 }
     while (true) {
         val toolsAvailable = catalog != null && catalog.tools.isNotEmpty()
         val underLimit = toolsAvailable && executed < limit
@@ -121,7 +128,10 @@ suspend fun runToolLoop(
                             roundText.append(event.text)
                             onContent(event.text)
                         }
-                        is StreamEvent.Metrics -> onMetrics(event.stats)
+                        is StreamEvent.Metrics -> {
+                            event.stats.usedTokens?.takeIf { it > 0 }?.let { meteredPrompt = it }
+                            onMetrics(event.stats)
+                        }
                         is StreamEvent.Reasoning -> {
                             streamTokensOrCalls++
                             roundReasoning.append(event.text)
@@ -197,6 +207,13 @@ suspend fun runToolLoop(
             content = visible.ifBlank { null },
             toolCalls = toolCalls
         )
+        val promptNow = meteredPrompt ?: estimatePromptTokens(messages)
+        val resultCap = toolResultCharCap(
+            contextTokens = contextTokens,
+            promptTokens = promptNow,
+            maxTokens = maxTokens,
+            resultCount = batch.size
+        )
         for (call in toolCalls) {
             val exposed = catalog?.findLoose(call.function.name)
             val arguments = if (exposed == null) call.function.arguments else fitArguments(exposed.tool, call.function.arguments)
@@ -214,7 +231,7 @@ suspend fun runToolLoop(
                     McpCallResult("Tool error: ${e.explain()}", isError = true)
                 }
             }
-            val text = capToolResult(outcome.text)
+            val text = capToolResult(outcome.text, resultCap)
             onToolResult(
                 ToolTrace(
                     serverName = labelServer,
@@ -243,9 +260,3 @@ private class PartialCall {
     val arguments: StringBuilder = StringBuilder()
 }
 
-internal fun capToolResult(text: String): String {
-    if (text.length <= MAX_TOOL_RESULT_CHARS) return text
-    val omitted = text.length - MAX_TOOL_RESULT_CHARS
-    return text.take(MAX_TOOL_RESULT_CHARS) +
-        "\n…(truncated, $omitted more characters left out so the model can finish)"
-}

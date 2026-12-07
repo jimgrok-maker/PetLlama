@@ -3,7 +3,10 @@ package com.jimgrok.petllama.network
 /** How much of an old tool result later rounds and later turns may see. */
 internal const val HISTORY_TOOL_CHARS = 500
 
-/** How much of one user or assistant message is sent when it is enormous. */
+/**
+ * Fallback cut for one user or assistant message when the context length
+ * is unknown. A known context uses [messageCharCap] instead.
+ */
 internal const val HISTORY_MESSAGE_CHARS = 6_000
 
 /**

@@ -338,9 +338,76 @@ class ToolChatTest {
     @Test
     fun hugeToolResultIsCutDownBeforeItIsSent() {
         val text = capToolResult("x".repeat(5_000))
-        assertTrue(text.contains("truncated"))
-        assertTrue(text.contains("1000 more characters"))
+        assertTrue(text.startsWith("x".repeat(4_000)))
+        assertTrue(text.contains("showing 4000 of 5000 characters"))
+        assertTrue(text.contains("narrower request"))
         assertTrue(text.length < 5_000)
+    }
+
+    @Test
+    fun a28KbToolResultIsKeptWhenTheContextHasRoom() = runBlocking {
+        val file = "k".repeat(28 * 1024)
+        val bodies = mutableListOf<String>()
+        val llama = scriptedLlama(bodies)
+        llama.start()
+        try {
+            val traces = mutableListOf<ToolTrace>()
+            runToolLoop(
+                llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                messages = mutableListOf(Msg("user", "read the file")),
+                buildRequest = { msgs, tools ->
+                    ChatRequest(model = "m", messages = msgs, tools = tools, maxTokens = 2_048)
+                },
+                catalog = readCatalog(),
+                callTool = { _, _ -> McpCallResult(file, isError = false) },
+                contextTokens = 49_200,
+                maxTokens = 2_048,
+                promptTokens = 18_400,
+                onContent = {},
+                onRoundDone = {},
+                onToolStart = { _, _, _ -> },
+                onToolResult = { traces += it }
+            )
+            assertEquals(file, traces.single().result)
+            assertFalse(traces.single().result.contains("narrower request"))
+            assertTrue(bodies[1].contains(file))
+        } finally {
+            llama.shutdown()
+        }
+    }
+
+    @Test
+    fun toolResultsInOneStepShareTheFreeContextBudget() = runBlocking {
+        val raw = "k".repeat(40_000)
+        val cap = toolResultCharCap(49_200, 10_000, 2_048, resultCount = 2)
+        assertTrue(cap < raw.length)
+        val llama = scriptedLlama(mutableListOf(), calls = 2)
+        llama.start()
+        try {
+            val traces = mutableListOf<ToolTrace>()
+            runToolLoop(
+                llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                messages = mutableListOf(Msg("user", "read both")),
+                buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
+                catalog = readCatalog(),
+                callTool = { _, _ -> McpCallResult(raw, isError = false) },
+                contextTokens = 49_200,
+                maxTokens = 2_048,
+                promptTokens = 10_000,
+                onContent = {},
+                onRoundDone = {},
+                onToolStart = { _, _, _ -> },
+                onToolResult = { traces += it }
+            )
+            assertEquals(2, traces.size)
+            for (trace in traces) {
+                assertTrue(trace.result.startsWith("k".repeat(cap)))
+                assertTrue(trace.result.contains("showing $cap of ${raw.length} characters"))
+                assertTrue(trace.result.contains("narrower request"))
+            }
+        } finally {
+            llama.shutdown()
+        }
     }
 
     @Test
@@ -359,6 +426,33 @@ class ToolChatTest {
         assertTrue(catalog.tools.all { it.exposedName.length <= 64 })
         assertEquals(catalog.tools.size, catalog.tools.map { it.exposedName }.toSet().size)
         assertEquals("s12_create_issue", catalog.tools[1].exposedName)
+    }
+
+    private fun readCatalog(): ToolCatalog {
+        val server = McpServerEntity(id = 1, name = "github", url = "https://example/mcp")
+        return ToolCatalog.from(listOf(server to listOf(McpTool("read", "read a file", com.google.gson.JsonObject()))))
+    }
+
+    /** First round asks for [calls] reads. The next round answers "ok". */
+    private fun scriptedLlama(bodies: MutableList<String>, calls: Int = 1): MockWebServer {
+        val llama = MockWebServer()
+        var round = 0
+        val callsJson = (0 until calls).joinToString(",") { index ->
+            """{"index":$index,"id":"c$index","function":{"name":"s1_read","arguments":"{}"}}"""
+        }
+        llama.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                bodies += request.body.readUtf8()
+                round++
+                val sse = if (round == 1) {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[$callsJson]}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                }
+                return MockResponse().setBody(sse)
+            }
+        }
+        return llama
     }
 
     private fun rpc(id: Int?, result: String): MockResponse =

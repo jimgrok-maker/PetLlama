@@ -3,7 +3,7 @@ package com.jimgrok.petllama.ui.chat
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.capHistoryText
-import com.jimgrok.petllama.network.HISTORY_MESSAGE_CHARS
+import com.jimgrok.petllama.network.messageCharCap
 import com.jimgrok.petllama.network.toolHistoryNote
 
 /** How many recent user turns stay verbatim after Compact. */
@@ -56,13 +56,17 @@ internal fun summaryRequestMessages(history: List<Msg>): List<Msg> =
 internal fun outgoingMessages(
     history: List<UiMessage>,
     systemPrompt: String,
-    limit: Int = 20
+    limit: Int = 20,
+    contextTokens: Int? = null,
+    promptTokens: Int? = null,
+    maxTokens: Int? = null
 ): List<Msg> {
     val sendable = history.filter { it.id >= 0 && !it.omittedFromModel && !it.isStreaming }
     val msgs = ArrayList<Msg>(sendable.size + 2)
     if (systemPrompt.isNotBlank()) msgs += Msg("system", systemPrompt)
     val summary = sendable.lastOrNull { it.isSummary && it.content.isNotBlank() }
     if (summary != null) msgs += Msg("user", summary.content)
+    val messageLimit = messageCharCap(contextTokens, promptTokens, maxTokens)
     sendable.filter { !it.isSummary && it.content.isNotBlank() }.takeLast(limit).forEach { message ->
         msgs += when (message.role) {
             "tool" -> Msg("user", toolHistoryNote(message.toolName, message.content))
@@ -70,9 +74,9 @@ internal fun outgoingMessages(
                 val split = extractThinkTags(message.content)
                 val answer = if (split.reasoning.isNotEmpty()) split.answer else message.content
                 if (answer.isBlank()) return@forEach
-                Msg(message.role, capHistoryText(answer, HISTORY_MESSAGE_CHARS, "message shortened"))
+                Msg(message.role, capHistoryText(answer, messageLimit, "message shortened"))
             }
-            else -> Msg(message.role, capHistoryText(message.content, HISTORY_MESSAGE_CHARS, "message shortened"))
+            else -> Msg(message.role, capHistoryText(message.content, messageLimit, "message shortened"))
         }
     }
     return msgs
