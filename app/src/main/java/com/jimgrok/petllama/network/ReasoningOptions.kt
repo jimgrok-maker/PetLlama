@@ -23,7 +23,8 @@ data class ReasoningChoice(
             ReasoningChoice(id = "off", label = "Off", enableThinking = false),
             effort("low", "Low"),
             effort("medium", "Medium"),
-            effort("high", "High")
+            effort("high", "High"),
+            effort("xhigh", "XHigh")
         )
 
         private fun effort(id: String, label: String) = ReasoningChoice(
@@ -42,11 +43,17 @@ data class ReasoningRequest(
     val chatTemplateKwargs: JsonObject? = null
 )
 
-fun ChatRequest.withReasoning(choice: ReasoningChoice): ChatRequest {
+fun ChatRequest.withReasoning(
+    choice: ReasoningChoice,
+    preserveThinking: Boolean = false
+): ChatRequest {
     val fields = reasoningRequestFor(choice)
+    val copied = fields.chatTemplateKwargs?.deepCopy()
+    val kwargs = if (copied is JsonObject) copied else JsonObject()
+    if (preserveThinking) kwargs.addProperty("preserve_thinking", true)
     return copy(
         reasoningEffort = fields.reasoningEffort,
-        chatTemplateKwargs = fields.chatTemplateKwargs
+        chatTemplateKwargs = kwargs.takeIf { it.size() > 0 }
     )
 }
 
@@ -76,7 +83,7 @@ fun reasoningRequestFor(choice: ReasoningChoice): ReasoningRequest {
  * otherwise the level names written in the chat template. Off is included only
  * when the template (or kwargs) mentions enable_thinking.
  * Nothing detected, including a missing /props body, falls back to
- * Default / Off / Low / Medium / High.
+ * Default / Off / Low / Medium / High / XHigh.
  */
 fun reasoningChoicesFromProps(propsJson: String?): List<ReasoningChoice> {
     if (propsJson.isNullOrBlank()) return ReasoningChoice.fallback
@@ -182,7 +189,8 @@ private fun labelFor(name: String): String = when (name) {
     "low" -> "Low"
     "medium" -> "Medium"
     "high" -> "High"
-    "extra_high", "xhigh" -> "Extra high"
+    "extra_high" -> "Extra high"
+    "xhigh" -> "XHigh"
     "max" -> "Max"
     else -> name.replace('_', ' ').replaceFirstChar { it.titlecase() }
 }

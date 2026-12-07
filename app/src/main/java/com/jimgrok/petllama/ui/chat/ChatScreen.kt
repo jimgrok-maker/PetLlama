@@ -105,6 +105,10 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.jimgrok.petllama.network.ContextBand
 import com.jimgrok.petllama.network.ReasoningChoice
+import com.jimgrok.petllama.network.SamplingPreset
+import com.jimgrok.petllama.network.StoredChatParams
+import com.jimgrok.petllama.network.presetAfterReasoningChange
+import com.jimgrok.petllama.network.presetNumbers
 import com.jimgrok.petllama.network.contextFill
 import com.jimgrok.petllama.network.formatSpeed
 import com.jimgrok.petllama.network.formatTokenCount
@@ -461,21 +465,20 @@ fun ChatScreen(
 
     if (showParams) {
         ParamsSheet(
+            presetId = state.samplingPreset,
             temperature = state.temperature,
             topP = state.topP,
+            topK = state.topK,
+            minP = state.minP,
+            presencePenalty = state.presencePenalty,
+            preserveThinking = state.preserveThinking,
             maxTokens = state.maxTokens,
             maxToolCalls = state.maxToolCalls,
             systemPrompt = state.systemPrompt,
             reasoningLevel = state.reasoningLevel,
             reasoningChoices = state.reasoningChoices,
             autoCompact = state.autoCompact,
-            onTemperature = vm::setTemperature,
-            onTopP = vm::setTopP,
-            onMaxTokens = vm::setMaxTokens,
-            onReasoningLevel = vm::setReasoningLevel,
-            onAutoCompact = vm::setAutoCompact,
-            onMaxToolCalls = vm::setMaxToolCalls,
-            onSystemPrompt = vm::setSystemPrompt,
+            onApply = { vm.applyChatSettings(it); showParams = false },
             onDismiss = { showParams = false }
         )
     }
@@ -1274,31 +1277,51 @@ private fun copyToClipboard(context: Context, text: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ParamsSheet(
+    presetId: String,
     temperature: Float,
     topP: Float,
+    topK: Int,
+    minP: Float,
+    presencePenalty: Float,
+    preserveThinking: Boolean,
     maxTokens: Int?,
     maxToolCalls: Int,
     systemPrompt: String,
     reasoningLevel: String,
     reasoningChoices: List<ReasoningChoice>,
     autoCompact: Boolean,
-    onTemperature: (Float) -> Unit,
-    onTopP: (Float) -> Unit,
-    onMaxTokens: (Int?) -> Unit,
-    onReasoningLevel: (String) -> Unit,
-    onAutoCompact: (Boolean) -> Unit,
-    onMaxToolCalls: (Int) -> Unit,
-    onSystemPrompt: (String) -> Unit,
+    onApply: (StoredChatParams) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var preset by remember { mutableStateOf(presetId) }
     var temp by remember { mutableStateOf(temperature) }
     var top by remember { mutableStateOf(topP) }
+    var topKText by remember { mutableStateOf(topK.toString()) }
+    var minPValue by remember { mutableStateOf(minP) }
+    var presence by remember { mutableStateOf(presencePenalty) }
+    var preserve by remember { mutableStateOf(preserveThinking) }
     var maxTok by remember { mutableStateOf(maxTokens?.toString().orEmpty()) }
     var maxTools by remember { mutableStateOf(maxToolCalls.toString()) }
     var sys by remember { mutableStateOf(systemPrompt) }
     var reasoning by remember(reasoningLevel) { mutableStateOf(reasoningLevel) }
     var auto by remember(autoCompact) { mutableStateOf(autoCompact) }
     var reasoningMenu by remember { mutableStateOf(false) }
+    var presetMenu by remember { mutableStateOf(false) }
+    var advancedOpen by remember { mutableStateOf(false) }
+
+    fun markCustom() {
+        preset = SamplingPreset.Custom.id
+    }
+
+    fun applyPreset(next: SamplingPreset) {
+        preset = next.id
+        val numbers = presetNumbers(next) ?: return
+        temp = numbers.temperature
+        top = numbers.topP
+        topKText = numbers.topK.toString()
+        presence = numbers.presencePenalty
+        numbers.minP?.let { minPValue = it }
+    }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -1315,6 +1338,47 @@ fun ParamsSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("Chat parameters", style = MaterialTheme.typography.titleLarge)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Preset", style = MaterialTheme.typography.bodyMedium, color = PetLlamaColors.TextSecondary)
+                Box {
+                    val current = SamplingPreset.fromId(preset).label
+                    TextButton(onClick = { presetMenu = true }) {
+                        Text(current, color = PetLlamaColors.Amber, fontWeight = FontWeight.SemiBold)
+                    }
+                    DropdownMenu(
+                        expanded = presetMenu,
+                        onDismissRequest = { presetMenu = false },
+                        modifier = Modifier.background(PetLlamaColors.SurfaceElevated)
+                    ) {
+                        SamplingPreset.values().forEach { choice ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        choice.label,
+                                        color = if (choice.id == preset) PetLlamaColors.Amber else PetLlamaColors.TextPrimary
+                                    )
+                                },
+                                onClick = {
+                                    applyPreset(choice)
+                                    presetMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            if (preset == SamplingPreset.ServerDefaults.id) {
+                Text(
+                    "Temperature and the sampling fields below are not sent, so the server's own flags apply.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PetLlamaColors.TextMuted
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1341,7 +1405,12 @@ fun ParamsSheet(
                                     )
                                 },
                                 onClick = {
+                                    val next = presetAfterReasoningChange(
+                                        SamplingPreset.fromId(preset),
+                                        choice.id
+                                    )
                                     reasoning = choice.id
+                                    if (next.id != preset) applyPreset(next)
                                     reasoningMenu = false
                                 }
                             )
@@ -1383,7 +1452,10 @@ fun ParamsSheet(
             }
             Slider(
                 value = temp,
-                onValueChange = { temp = it },
+                onValueChange = {
+                    temp = it
+                    markCustom()
+                },
                 valueRange = 0f..2f,
                 steps = 19,
                 colors = SliderDefaults.colors(
@@ -1403,7 +1475,10 @@ fun ParamsSheet(
             }
             Slider(
                 value = top,
-                onValueChange = { top = it },
+                onValueChange = {
+                    top = it
+                    markCustom()
+                },
                 valueRange = 0f..1f,
                 steps = 9,
                 colors = SliderDefaults.colors(
@@ -1435,6 +1510,114 @@ fun ParamsSheet(
                 )
             }
 
+            Surface(
+                onClick = { advancedOpen = !advancedOpen },
+                shape = RoundedCornerShape(14.dp),
+                color = PetLlamaColors.SurfaceCard,
+                border = BorderStroke(1.dp, PetLlamaColors.BorderSubtle)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Advanced sampling",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PetLlamaColors.TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            if (advancedOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (advancedOpen) "Hide advanced sampling" else "Show advanced sampling",
+                            tint = PetLlamaColors.TextMuted
+                        )
+                    }
+                    AnimatedVisibility(visible = advancedOpen) {
+                        Column(
+                            modifier = Modifier.padding(top = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = topKText,
+                                onValueChange = { raw ->
+                                    topKText = raw.filter { it.isDigit() }
+                                    markCustom()
+                                },
+                                label = { Text("Top-K") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = petLlamaFieldColors(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Min-P", style = MaterialTheme.typography.bodyMedium, color = PetLlamaColors.TextSecondary)
+                                ValueBadge("%.2f".format(minPValue))
+                            }
+                            Slider(
+                                value = minPValue,
+                                onValueChange = {
+                                    minPValue = it
+                                    markCustom()
+                                },
+                                valueRange = 0f..1f,
+                                steps = 19,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = PetLlamaColors.Amber,
+                                    activeTrackColor = PetLlamaColors.Amber,
+                                    inactiveTrackColor = PetLlamaColors.SurfaceElevated
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Presence penalty", style = MaterialTheme.typography.bodyMedium, color = PetLlamaColors.TextSecondary)
+                                ValueBadge("%.2f".format(presence))
+                            }
+                            Slider(
+                                value = presence.coerceIn(0f, 2f),
+                                onValueChange = {
+                                    presence = it
+                                    markCustom()
+                                },
+                                valueRange = 0f..2f,
+                                steps = 39,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = PetLlamaColors.Amber,
+                                    activeTrackColor = PetLlamaColors.Amber,
+                                    inactiveTrackColor = PetLlamaColors.SurfaceElevated
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("Preserve thinking", style = MaterialTheme.typography.bodyMedium, color = PetLlamaColors.TextSecondary)
+                                    Text(
+                                        "Send earlier reasoning with the next reply, still trimmed when it is very long.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PetLlamaColors.TextMuted
+                                    )
+                                }
+                                Switch(
+                                    checked = preserve,
+                                    onCheckedChange = { preserve = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PetLlamaColors.Amber,
+                                        checkedTrackColor = PetLlamaColors.Amber.copy(alpha = 0.45f)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = sys,
                 onValueChange = { sys = it },
@@ -1447,14 +1630,22 @@ fun ParamsSheet(
 
             Button(
                 onClick = {
-                    onTemperature(temp)
-                    onTopP(top)
-                    onMaxTokens(maxTok.toIntOrNull()?.takeIf { it > 0 })
-                    onMaxToolCalls(maxTools.toIntOrNull()?.takeIf { it > 0 } ?: maxToolCalls)
-                    onSystemPrompt(sys)
-                    onReasoningLevel(reasoning)
-                    onAutoCompact(auto)
-                    onDismiss()
+                    onApply(
+                        StoredChatParams(
+                            preset = SamplingPreset.fromId(preset),
+                            temperature = temp,
+                            topP = top,
+                            topK = topKText.toIntOrNull()?.takeIf { it > 0 } ?: 20,
+                            minP = minPValue,
+                            presencePenalty = presence,
+                            maxTokens = maxTok.toIntOrNull()?.takeIf { it > 0 },
+                            maxToolCalls = maxTools.toIntOrNull()?.takeIf { it > 0 } ?: maxToolCalls,
+                            systemPrompt = sys,
+                            reasoningLevel = reasoning,
+                            autoCompact = auto,
+                            preserveThinking = preserve
+                        )
+                    )
                 },
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(

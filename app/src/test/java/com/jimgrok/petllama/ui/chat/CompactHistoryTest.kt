@@ -2,6 +2,7 @@ package com.jimgrok.petllama.ui.chat
 
 import com.jimgrok.petllama.network.ChatRequest
 import com.jimgrok.petllama.network.GsonHolder
+import com.jimgrok.petllama.network.HISTORY_MESSAGE_CHARS
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.shrinkOlderToolResults
@@ -40,6 +41,55 @@ class CompactHistoryTest {
         assertEquals("four", sent[4].content)
         assertEquals("a4", sent[5].content)
         assertFalse(sent.any { it.content == "one" || it.content == "two" })
+    }
+
+    @Test
+    fun preserveThinkingKeepsReasoningAndStillTrimsIt() {
+        val history = listOf(
+            UiMessage(1, "user", "hi"),
+            UiMessage(
+                2,
+                "assistant",
+                "<think>secret plan</think>the answer",
+                reasoning = "stored reasoning " + "x".repeat(HISTORY_MESSAGE_CHARS + 400)
+            )
+        )
+        val kept = outgoingMessages(history, systemPrompt = "", preserveThinking = true)
+        val assistant = kept.last()
+        assertTrue(assistant.content.orEmpty().contains("<think>secret plan</think>"))
+        assertTrue(assistant.reasoningContent.orEmpty().startsWith("stored reasoning"))
+        assertTrue("reasoning shortened" in assistant.reasoningContent.orEmpty())
+        assertTrue(assistant.reasoningContent.orEmpty().length < HISTORY_MESSAGE_CHARS + 100)
+    }
+
+    @Test
+    fun preserveThinkingStaysInsideTheFreeContext() {
+        val reasoning = "plan " + "r".repeat(20_000)
+        val history = listOf(
+            UiMessage(1, "user", "hi"),
+            UiMessage(2, "assistant", "the answer", reasoning = reasoning)
+        )
+        val roomy = outgoingMessages(
+            history,
+            systemPrompt = "",
+            contextTokens = 49_200,
+            promptTokens = 18_400,
+            maxTokens = 2_048,
+            preserveThinking = true
+        )
+        assertEquals(reasoning, roomy.last().reasoningContent)
+        val tight = outgoingMessages(
+            history,
+            systemPrompt = "",
+            contextTokens = 8_192,
+            promptTokens = 7_600,
+            maxTokens = 512,
+            preserveThinking = true
+        )
+        val capped = tight.last().reasoningContent.orEmpty()
+        assertTrue(capped.startsWith("plan "))
+        assertTrue("reasoning shortened" in capped)
+        assertTrue(capped.length < 500)
     }
 
     @Test

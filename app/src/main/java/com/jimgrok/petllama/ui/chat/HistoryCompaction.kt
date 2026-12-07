@@ -3,7 +3,9 @@ package com.jimgrok.petllama.ui.chat
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.capHistoryText
+import com.jimgrok.petllama.network.freeContextTokens
 import com.jimgrok.petllama.network.messageCharCap
+import com.jimgrok.petllama.network.tokensToChars
 import com.jimgrok.petllama.network.toolHistoryNote
 
 /** How many recent user turns stay verbatim after Compact. */
@@ -51,7 +53,8 @@ internal fun summaryRequestMessages(history: List<Msg>): List<Msg> =
 /**
  * What the model actually sees.
  * Compacted rows are skipped. One summary stands in for them.
- * Reasoning is never copied back. Huge answers and tool pages are shortened.
+ * Reasoning is left out unless [preserveThinking] is on. Huge answers,
+ * saved reasoning, and tool pages are still shortened.
  */
 internal fun outgoingMessages(
     history: List<UiMessage>,
@@ -59,7 +62,8 @@ internal fun outgoingMessages(
     limit: Int = 20,
     contextTokens: Int? = null,
     promptTokens: Int? = null,
-    maxTokens: Int? = null
+    maxTokens: Int? = null,
+    preserveThinking: Boolean = false
 ): List<Msg> {
     val sendable = history.filter { it.id >= 0 && !it.omittedFromModel && !it.isStreaming }
     val msgs = ArrayList<Msg>(sendable.size + 2)
@@ -67,17 +71,63 @@ internal fun outgoingMessages(
     val summary = sendable.lastOrNull { it.isSummary && it.content.isNotBlank() }
     if (summary != null) msgs += Msg("user", summary.content)
     val messageLimit = messageCharCap(contextTokens, promptTokens, maxTokens)
-    sendable.filter { !it.isSummary && it.content.isNotBlank() }.takeLast(limit).forEach { message ->
+    sendable.filter { message ->
+        !message.isSummary && (
+            message.content.isNotBlank() ||
+                (preserveThinking && !message.reasoning.isNullOrBlank())
+            )
+    }.takeLast(limit).forEach { message ->
         msgs += when (message.role) {
             "tool" -> Msg("user", toolHistoryNote(message.toolName, message.content))
-            "assistant" -> {
-                val split = extractThinkTags(message.content)
-                val answer = if (split.reasoning.isNotEmpty()) split.answer else message.content
-                if (answer.isBlank()) return@forEach
-                Msg(message.role, capHistoryText(answer, messageLimit, "message shortened"))
-            }
+            "assistant" -> assistantHistoryMessage(
+                message,
+                preserveThinking,
+                messageLimit,
+                contextTokens,
+                promptTokens,
+                maxTokens
+            ) ?: return@forEach
             else -> Msg(message.role, capHistoryText(message.content, messageLimit, "message shortened"))
         }
     }
     return msgs
+}
+
+private fun assistantHistoryMessage(
+    message: UiMessage,
+    preserveThinking: Boolean,
+    messageLimit: Int,
+    contextTokens: Int?,
+    promptTokens: Int?,
+    maxTokens: Int?
+): Msg? {
+    val split = extractThinkTags(message.content)
+    val answer = if (!preserveThinking && split.reasoning.isNotEmpty()) split.answer else message.content
+    val reasoning = if (preserveThinking) message.reasoning?.takeIf { it.isNotBlank() } else null
+    if (answer.isBlank() && reasoning.isNullOrBlank()) return null
+    val content = capHistoryText(answer, messageLimit, "message shortened")
+    return Msg(
+        role = message.role,
+        content = content,
+        reasoningContent = reasoning?.let { text ->
+            val room = reasoningRoom(contextTokens, promptTokens, maxTokens, content.length, messageLimit)
+            if (room <= 0) null else capHistoryText(text, room, "reasoning shortened")
+        }
+    )
+}
+
+/**
+ * Saved reasoning was not in the metered prompt, so it only uses the free
+ * context left after this message. Unknown context keeps the message cap.
+ */
+private fun reasoningRoom(
+    contextTokens: Int?,
+    promptTokens: Int?,
+    maxTokens: Int?,
+    contentChars: Int,
+    messageLimit: Int
+): Int {
+    if (contextTokens == null || contextTokens <= 0) return messageLimit
+    val freeChars = tokensToChars(freeContextTokens(contextTokens, promptTokens ?: 0, maxTokens))
+    return (freeChars - contentChars.coerceAtLeast(0)).coerceAtLeast(0)
 }

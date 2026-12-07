@@ -36,15 +36,16 @@ class ReasoningOptionsTest {
         val props = """{"chat_template":${com.google.gson.Gson().toJson(qwenTemplate)},"chat_template_caps":{"reasoning_effort_levels":["low","medium","xhigh"]}}"""
         val choices = reasoningChoicesFromProps(props)
         assertEquals(listOf("default", "off", "low", "medium", "xhigh"), choices.map { it.id })
-        assertEquals("Extra high", choices.first { it.id == "xhigh" }.label)
+        assertEquals("XHigh", choices.first { it.id == "xhigh" }.label)
     }
 
     @Test
-    fun missingPropsFallsBackToDefaultOffLowMediumHigh() {
+    fun missingPropsFallsBackToDefaultOffLowMediumHighAndXHigh() {
         assertEquals(
-            listOf("default", "off", "low", "medium", "high"),
+            listOf("default", "off", "low", "medium", "high", "xhigh"),
             reasoningChoicesFromProps(null).map { it.id }
         )
+        assertEquals("XHigh", reasoningChoicesFromProps(null).first { it.id == "xhigh" }.label)
         assertEquals(
             reasoningChoicesFromProps(null).map { it.id },
             reasoningChoicesFromProps("""{"default_generation_settings":{"n_ctx":32768}}""").map { it.id }

@@ -61,6 +61,9 @@ data class ChatRequest(
     @SerializedName("stream") val stream: Boolean = true,
     @SerializedName("temperature") val temperature: Float? = null,
     @SerializedName("top_p") val topP: Float? = null,
+    @SerializedName("top_k") val topK: Int? = null,
+    @SerializedName("min_p") val minP: Float? = null,
+    @SerializedName("presence_penalty") val presencePenalty: Float? = null,
     @SerializedName("max_tokens") val maxTokens: Int? = null,
     @SerializedName("tools") val tools: List<ToolSpec>? = null,
     /** Omitted when null so Default stays identical to a request without this field. */
@@ -95,7 +98,9 @@ data class Msg(
     @SerializedName("role") val role: String,
     @SerializedName("content") val content: String? = null,
     @SerializedName("tool_calls") val toolCalls: List<ToolCall>? = null,
-    @SerializedName("tool_call_id") val toolCallId: String? = null
+    @SerializedName("tool_call_id") val toolCallId: String? = null,
+    /** Prior reasoning, sent only when Preserve thinking is on. Omitted when null. */
+    @SerializedName("reasoning_content") val reasoningContent: String? = null
 )
 
 object GsonHolder { val gson = Gson() }
