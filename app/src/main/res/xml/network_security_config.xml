@@ -3,23 +3,28 @@
   PetLlama talks to a user-supplied llama.cpp server, typically on a
   home LAN or a Tailscale tailnet, which is usually plain HTTP.
 
-  This config keeps the platform default (cleartext blocked) for the
-  public internet, but exempts private-range addresses:
+  Android's <domain> element matches hostnames, not IP CIDR ranges, so
+  private networks are exempted via <pin-set> with <ip> elements, which
+  are matched against the literal IP address of the connection:
     - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16  (RFC 1918 LAN)
-    - 127.0.0.1 / ::1                            (loopback, emulator)
+    - 127.0.0.0/8                                 (loopback, emulator)
     - 169.254.0.0/16                             (link-local)
     - 100.64.0.0/10                              (CGNAT, includes Tailscale)
+
+  Everything else keeps the platform default: cleartext blocked.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
 
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">10.0.0.0</domain>
-        <domain includeSubdomains="false">172.16.0.0</domain>
-        <domain includeSubdomains="false">192.168.0.0</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">169.254.0.0</domain>
-        <domain includeSubdomains="false">100.64.0.0</domain>
+        <pin-set expiration="2099-01-01">
+            <ip>10.0.0.0/8</ip>
+            <ip>172.16.0.0/12</ip>
+            <ip>192.168.0.0/16</ip>
+            <ip>127.0.0.0/8</ip>
+            <ip>::1</ip>
+            <ip>169.254.0.0/16</ip>
+            <ip>100.64.0.0/10</ip>
+        </pin-set>
     </domain-config>
 </network-security-config>
