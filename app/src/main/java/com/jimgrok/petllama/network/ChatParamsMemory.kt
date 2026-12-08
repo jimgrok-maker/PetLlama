@@ -1,6 +1,7 @@
 package com.jimgrok.petllama.network
 
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 
 /** One saved chat-settings blob. [maxTokens] null means Auto. */
 data class StoredChatParams(
@@ -15,7 +16,9 @@ data class StoredChatParams(
     val systemPrompt: String = "",
     val reasoningLevel: String = ReasoningChoice.Default.id,
     val autoCompact: Boolean = true,
-    val preserveThinking: Boolean = false
+    val preserveThinking: Boolean = false,
+    /** When on, each request gets a fresh local clock line. Not saved in the chat. */
+    val includeCurrentDateTime: Boolean = true
 )
 
 data class ResolvedChatParams(
@@ -91,9 +94,17 @@ fun saveChatParams(store: KeyValueStore, serverUrl: String, modelId: String, par
     store.putBoolean(KEY_LEGACY_APPLIED, true)
 }
 
-private fun decodeChatParams(json: String): StoredChatParams =
-    runCatching { paramsGson.fromJson(json, StoredChatParams::class.java) }.getOrNull()
-        ?: defaultChatParams()
+private fun decodeChatParams(json: String): StoredChatParams {
+    val parsed = runCatching { paramsGson.fromJson(json, StoredChatParams::class.java) }.getOrNull()
+        ?: return defaultChatParams()
+    val root = runCatching { JsonParser.parseString(json) }.getOrNull()
+        ?.takeIf { it.isJsonObject }?.asJsonObject
+    // Older saves have no clock switch. Gson would read a missing boolean as false.
+    if (root != null && !root.has("includeCurrentDateTime")) {
+        return parsed.copy(includeCurrentDateTime = true)
+    }
+    return parsed
+}
 
 /** Old installs stored one set of values for every model. Those stay Custom so the numbers are sent as saved. */
 internal fun legacyChatParams(store: KeyValueStore): StoredChatParams {

@@ -63,7 +63,8 @@ internal fun outgoingMessages(
     contextTokens: Int? = null,
     promptTokens: Int? = null,
     maxTokens: Int? = null,
-    preserveThinking: Boolean = false
+    preserveThinking: Boolean = false,
+    dateTimeNote: String? = null
 ): List<Msg> {
     val sendable = history.filter { it.id >= 0 && !it.omittedFromModel && !it.isStreaming }
     val msgs = ArrayList<Msg>(sendable.size + 2)
@@ -90,6 +91,7 @@ internal fun outgoingMessages(
             else -> Msg(message.role, capHistoryText(message.content, messageLimit, "message shortened"))
         }
     }
+    if (!dateTimeNote.isNullOrBlank()) msgs += Msg("system", dateTimeNote)
     return msgs
 }
 
