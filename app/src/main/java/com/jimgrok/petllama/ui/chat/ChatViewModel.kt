@@ -13,6 +13,7 @@ import com.jimgrok.petllama.data.McpServerEntity
 import com.jimgrok.petllama.data.MessageEntity
 import com.jimgrok.petllama.data.ServerEntity
 import com.jimgrok.petllama.network.ChatRequest
+import com.jimgrok.petllama.network.currentDateTimeNote
 import com.jimgrok.petllama.network.KeyValueStore
 import com.jimgrok.petllama.network.SamplingPreset
 import com.jimgrok.petllama.network.StoredChatParams
@@ -106,6 +107,8 @@ class ChatViewModel : ViewModel() {
         val toolNotice: String? = null,
         /** Summarize older turns before the next send once the meter is near full. */
         val autoCompact: Boolean = true,
+        /** Fresh local clock on each request. Not written into the saved chat. */
+        val includeCurrentDateTime: Boolean = true,
         /** True while the summary request is running. */
         val compacting: Boolean = false
     )
@@ -390,7 +393,8 @@ class ChatViewModel : ViewModel() {
                 systemPrompt = params.systemPrompt,
                 reasoningLevel = params.reasoningLevel,
                 autoCompact = params.autoCompact,
-                preserveThinking = params.preserveThinking
+                preserveThinking = params.preserveThinking,
+                includeCurrentDateTime = params.includeCurrentDateTime
             )
         }
     }
@@ -668,7 +672,8 @@ class ChatViewModel : ViewModel() {
                         contextTokens = s.contextSize,
                         promptTokens = s.usedTokens,
                         maxTokens = s.maxTokens,
-                        preserveThinking = s.preserveThinking
+                        preserveThinking = s.preserveThinking,
+                        dateTimeNote = if (s.includeCurrentDateTime) currentDateTimeNote() else null
                     )
                 ),
                 stream = true,
@@ -784,7 +789,8 @@ class ChatViewModel : ViewModel() {
                 contextTokens = s.contextSize,
                 promptTokens = s.usedTokens,
                 maxTokens = s.maxTokens,
-                preserveThinking = s.preserveThinking
+                preserveThinking = s.preserveThinking,
+                dateTimeNote = if (s.includeCurrentDateTime) currentDateTimeNote() else null
             ).toMutableList()
             val client = LlamaClient(server)
             val sessions = mutableMapOf<Long, McpClient>()
@@ -962,7 +968,8 @@ private fun ChatViewModel.UiState.toStored() = StoredChatParams(
     systemPrompt = systemPrompt,
     reasoningLevel = reasoningLevel,
     autoCompact = autoCompact,
-    preserveThinking = preserveThinking
+    preserveThinking = preserveThinking,
+    includeCurrentDateTime = includeCurrentDateTime
 )
 
 private class PrefsStore(private val prefs: SharedPreferences) : KeyValueStore {

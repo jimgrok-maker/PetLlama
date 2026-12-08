@@ -478,6 +478,7 @@ fun ChatScreen(
             reasoningLevel = state.reasoningLevel,
             reasoningChoices = state.reasoningChoices,
             autoCompact = state.autoCompact,
+            includeCurrentDateTime = state.includeCurrentDateTime,
             onApply = { vm.applyChatSettings(it); showParams = false },
             onDismiss = { showParams = false }
         )
@@ -1290,6 +1291,7 @@ fun ParamsSheet(
     reasoningLevel: String,
     reasoningChoices: List<ReasoningChoice>,
     autoCompact: Boolean,
+    includeCurrentDateTime: Boolean,
     onApply: (StoredChatParams) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1305,6 +1307,7 @@ fun ParamsSheet(
     var sys by remember { mutableStateOf(systemPrompt) }
     var reasoning by remember(reasoningLevel) { mutableStateOf(reasoningLevel) }
     var auto by remember(autoCompact) { mutableStateOf(autoCompact) }
+    var includeClock by remember(includeCurrentDateTime) { mutableStateOf(includeCurrentDateTime) }
     var reasoningMenu by remember { mutableStateOf(false) }
     var presetMenu by remember { mutableStateOf(false) }
     var advancedOpen by remember { mutableStateOf(false) }
@@ -1435,6 +1438,33 @@ fun ParamsSheet(
                 Switch(
                     checked = auto,
                     onCheckedChange = { auto = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PetLlamaColors.Amber,
+                        checkedTrackColor = PetLlamaColors.Amber.copy(alpha = 0.45f)
+                    )
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        "Include current date & time",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PetLlamaColors.TextSecondary
+                    )
+                    Text(
+                        "Adds the phone's local time to each request. It is not saved in the chat.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PetLlamaColors.TextMuted
+                    )
+                }
+                Switch(
+                    checked = includeClock,
+                    onCheckedChange = { includeClock = it },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = PetLlamaColors.Amber,
                         checkedTrackColor = PetLlamaColors.Amber.copy(alpha = 0.45f)
@@ -1643,7 +1673,8 @@ fun ParamsSheet(
                             systemPrompt = sys,
                             reasoningLevel = reasoning,
                             autoCompact = auto,
-                            preserveThinking = preserve
+                            preserveThinking = preserve,
+                            includeCurrentDateTime = includeClock
                         )
                     )
                 },
