@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PetLlama talks to a user-supplied llama.cpp server, typically on a
+  home LAN or a Tailscale tailnet, which is usually plain HTTP.
+
+  Android's network security config cannot exempt IP CIDR ranges:
+  <domain> matches hostnames only, and <pin-set> is for certificate
+  pinning, not cleartext exemption. Since the app only ever connects
+  to a user-configured endpoint, cleartext is permitted globally here.
+  If the app ever adds internet-facing HTTPS APIs, tighten this with
+  per-domain <domain-config> entries.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
