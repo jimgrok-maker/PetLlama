@@ -1,5 +1,7 @@
 package com.jimgrok.petllama.ui.chat
 
+import com.jimgrok.petllama.network.parseLooseToolCalls
+
 /** Answer text separated from model reasoning. */
 data class ReasonedText(
     val reasoning: String,
@@ -39,6 +41,23 @@ fun extractThinkTags(raw: String): ReasonedText {
         .joinToString("\n\n")
         .trim()
     return ReasonedText(reasoning, rest.trim(), stillThinking)
+}
+
+/**
+ * Plain text put on the clipboard for a whole message.
+ * User and assistant copies are the answer markdown, without thinking tags
+ * and without tool-call markup. A tool message copies its result only.
+ */
+fun copyableMessageText(role: String, content: String): String {
+    if (role == "tool") return content
+    val source = if (role == "assistant") {
+        val answer = extractThinkTags(content).answer
+        answer.ifBlank { content }
+    } else {
+        content
+    }
+    val parsed = parseLooseToolCalls(source)
+    return if (parsed.calls.isNotEmpty()) parsed.prose.trim() else source.trim()
 }
 
 sealed class MarkdownBlock {
