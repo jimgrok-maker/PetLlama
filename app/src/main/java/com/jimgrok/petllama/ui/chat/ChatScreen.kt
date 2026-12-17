@@ -5,7 +5,12 @@ package com.jimgrok.petllama.ui.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.text.Spannable
+import android.text.method.ArrowKeyMovementMethod
+import android.text.style.ClickableSpan
+import android.view.MotionEvent
 import android.widget.TextView
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -33,6 +38,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -398,7 +404,7 @@ fun ChatScreen(
                                 DropdownMenuItem(
                                     text = { Text("Copy", color = PetLlamaColors.TextPrimary) },
                                     onClick = {
-                                        copyToClipboard(clipboardContext, msg.content)
+                                        copyMessage(clipboardContext, copyableMessageText(msg.role, msg.content))
                                         menuMessageId = null
                                     }
                                 )
@@ -960,6 +966,8 @@ fun MessageBubble(
     val split = if (isUser) ReasonedText("", content, false) else extractThinkTags(content)
     val thought = listOfNotNull(reasoning?.takeIf { it.isNotBlank() }, split.reasoning.takeIf { it.isNotEmpty() })
         .joinToString("\n\n")
+    val copyText = copyableMessageText(role, content)
+    val context = LocalContext.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -969,14 +977,15 @@ fun MessageBubble(
             ),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
     ) {
+        Column(
+            modifier = Modifier.weight(1f, fill = false),
+            horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+        ) {
         Surface(
             shape = bubbleShape,
             color = bg,
             border = BorderStroke(1.dp, border),
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .clip(bubbleShape)
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
+            modifier = Modifier.clip(bubbleShape)
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -991,7 +1000,9 @@ fun MessageBubble(
                 val answer = if (isUser) content else split.answer
                 if (answer.isNotEmpty()) {
                     if (isUser || isStreaming) {
-                        Text(answer, style = MaterialTheme.typography.bodyLarge, color = fg)
+                        SelectionContainer {
+                            Text(answer, style = MaterialTheme.typography.bodyLarge, color = fg)
+                        }
                     } else {
                         MarkdownAnswer(answer, fg, markwon)
                     }
@@ -1014,6 +1025,27 @@ fun MessageBubble(
                 }
             }
         }
+        if (copyText.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .combinedClickable(
+                        onClick = { copyMessage(context, copyText) },
+                        onLongClick = onLongClick
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = "Copy message",
+                    tint = PetLlamaColors.TextMuted,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+        }
     }
 }
 
@@ -1027,11 +1059,15 @@ private fun ThinkingBlock(text: String, active: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 8.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { open = !open }
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { open = !open }
+            ) {
                 if (active) {
                     CircularProgressIndicator(
                         color = PetLlamaColors.Amber,
@@ -1060,12 +1096,14 @@ private fun ThinkingBlock(text: String, active: Boolean) {
                 )
             }
             AnimatedVisibility(visible = open) {
-                Text(
-                    text,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PetLlamaColors.TextSecondary,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
+                SelectionContainer {
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PetLlamaColors.TextSecondary,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
             }
         }
     }
@@ -1176,11 +1214,15 @@ private fun MarkdownAnswer(markdown: String, color: Color, sharedMarkwon: Markwo
                             setLinkTextColor(PetLlamaColors.Sky.toArgb())
                             textSize = 15.5f
                             setLineSpacing(4f, 1.08f)
+                            setTextIsSelectable(true)
+                            movementMethod = LinkAndSelectMovementMethod
                         }
                     },
                     update = { view ->
                         view.setTextColor(color.toArgb())
                         markwon.setMarkdown(view, block.markdown)
+                        view.setTextIsSelectable(true)
+                        view.movementMethod = LinkAndSelectMovementMethod
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1233,7 +1275,7 @@ private fun CodeBlock(language: String, code: String) {
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
-                            copyToClipboard(context, code)
+                            copyMessage(context, code)
                             copied = true
                         }
                         .padding(horizontal = 6.dp, vertical = 3.dp)
@@ -1253,18 +1295,20 @@ private fun CodeBlock(language: String, code: String) {
                 }
             }
             HorizontalDivider(color = PetLlamaColors.BorderSubtle)
-            Row(
-                modifier = Modifier
-                    .horizontalScroll(rememberScrollState())
-                    .padding(12.dp)
-            ) {
-                Text(
-                    code,
-                    fontFamily = FontFamily.Monospace,
-                    color = PetLlamaColors.TextPrimary,
-                    style = MaterialTheme.typography.bodySmall,
-                    lineHeight = 19.sp
-                )
+            SelectionContainer {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        code,
+                        fontFamily = FontFamily.Monospace,
+                        color = PetLlamaColors.TextPrimary,
+                        style = MaterialTheme.typography.bodySmall,
+                        lineHeight = 19.sp
+                    )
+                }
             }
         }
     }
@@ -1273,6 +1317,36 @@ private fun CodeBlock(language: String, code: String) {
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText("PetLlama", text))
+}
+
+private fun copyMessage(context: Context, text: String) {
+    copyToClipboard(context, text)
+    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+}
+
+/**
+ * Selects text like a normal field and still opens links.
+ * [TextView.setTextIsSelectable] alone replaces the link movement method.
+ */
+private object LinkAndSelectMovementMethod : ArrowKeyMovementMethod() {
+    override fun onTouchEvent(widget: TextView, buffer: Spannable, event: MotionEvent): Boolean {
+        val action = event.action
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_DOWN) {
+            val layout = widget.layout
+            if (layout != null && layout.lineCount > 0) {
+                val x = event.x.toInt() - widget.totalPaddingLeft + widget.scrollX
+                val y = event.y.toInt() - widget.totalPaddingTop + widget.scrollY
+                val line = layout.getLineForVertical(y).coerceIn(0, layout.lineCount - 1)
+                val offset = layout.getOffsetForHorizontal(line, x.toFloat())
+                val links = buffer.getSpans(offset, offset, ClickableSpan::class.java)
+                if (links.isNotEmpty()) {
+                    if (action == MotionEvent.ACTION_UP) links[0].onClick(widget)
+                    return true
+                }
+            }
+        }
+        return super.onTouchEvent(widget, buffer, event)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

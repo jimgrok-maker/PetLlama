@@ -50,6 +50,27 @@ class MessageTextTest {
     }
 
     @Test
+    fun copyTextIsTheAnswerMarkdownWithoutThinkingOrToolCalls() {
+        val raw = "<think>plan the edit</think>\n\nSee `MainActivity`.\n" +
+            "<tool_call> <function=s2_get_file_contents> <parameter=owner> jimgrok-maker " +
+            "<parameter=repo> PetLlama <parameter=path> app/src/main </tool_call>"
+        assertEquals(
+            "See `MainActivity`.",
+            copyableMessageText("assistant", raw)
+        )
+        assertEquals("hello", copyableMessageText("user", "hello"))
+    }
+
+    @Test
+    fun toolResultCopyIsTheResultNotTheArguments() {
+        val result = "found 3 pages"
+        val args = """{"q":"cats"}"""
+        val copied = copyableMessageText("tool", result)
+        assertEquals(result, copied)
+        assertFalse(copied.contains(args))
+    }
+
+    @Test
     fun fourBacktickFenceContainsTripleBacktickExample() {
         val markdown = "````markdown\n```kotlin\nval x = 1\n```\n````"
         val blocks = splitFencedCode(markdown)
