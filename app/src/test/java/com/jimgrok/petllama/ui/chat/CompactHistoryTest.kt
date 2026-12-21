@@ -3,6 +3,7 @@ package com.jimgrok.petllama.ui.chat
 import com.jimgrok.petllama.network.ChatRequest
 import com.jimgrok.petllama.network.GsonHolder
 import com.jimgrok.petllama.network.HISTORY_MESSAGE_CHARS
+import com.jimgrok.petllama.network.HISTORY_TOOL_CHARS
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.shrinkOlderToolResults
@@ -143,14 +144,15 @@ class CompactHistoryTest {
 
     @Test
     fun olderToolResultsInTheSameTurnAreShortened() {
+        val long = "A".repeat(HISTORY_TOOL_CHARS + 5_000)
         val messages = mutableListOf(
             Msg("user", "look"),
-            Msg("tool", "A".repeat(2_000), toolCallId = "1"),
+            Msg("tool", long, toolCallId = "1"),
             Msg("tool", "B".repeat(2_000), toolCallId = "2")
         )
         shrinkOlderToolResults(messages)
         val older = messages[1].content.orEmpty()
-        assertTrue(older.length < 2_000)
+        assertTrue(older.length < long.length)
         assertTrue("earlier tool result shortened" in older)
         assertEquals(2_000, messages[2].content.orEmpty().length)
     }
