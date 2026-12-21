@@ -54,7 +54,7 @@ class ContextBudgetTest {
 
     @Test
     fun budgetIsSplitAcrossToolResultsFromTheSameStep() {
-        val context = 49_200
+        val context = 200_000
         val prompt = 10_000
         val maxTokens = 2_048
         val one = toolResultCharCap(context, prompt, maxTokens, resultCount = 1)
