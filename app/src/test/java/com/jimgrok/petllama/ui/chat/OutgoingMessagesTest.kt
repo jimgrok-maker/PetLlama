@@ -1,5 +1,6 @@
 package com.jimgrok.petllama.ui.chat
 
+import com.jimgrok.petllama.network.HISTORY_TOOL_CHARS
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.messageCharCap
 import org.junit.Assert.assertEquals
@@ -29,7 +30,7 @@ class OutgoingMessagesTest {
 
     @Test
     fun toolResultsAreShortenedAndArgumentsAreLeftOut() {
-        val page = "A".repeat(2_000)
+        val page = "A".repeat(HISTORY_TOOL_CHARS + 2_000)
         val history = listOf(
             UiMessage(1, "user", "search cats"),
             UiMessage(2, "tool", page, toolName = "Fetch / fetch", toolArgs = "{\"url\":\"https://example.com\"}"),
