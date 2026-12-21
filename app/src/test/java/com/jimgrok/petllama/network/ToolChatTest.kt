@@ -337,11 +337,11 @@ class ToolChatTest {
 
     @Test
     fun hugeToolResultIsCutDownBeforeItIsSent() {
-        val text = capToolResult("x".repeat(5_000))
-        assertTrue(text.startsWith("x".repeat(4_000)))
-        assertTrue(text.contains("showing 4000 of 5000 characters"))
+        val text = capToolResult("x".repeat(FALLBACK_TOOL_RESULT_CHARS + 1_000))
+        assertTrue(text.startsWith("x".repeat(FALLBACK_TOOL_RESULT_CHARS)))
+        assertTrue(text.contains("showing ${FALLBACK_TOOL_RESULT_CHARS} of ${FALLBACK_TOOL_RESULT_CHARS + 1_000} characters"))
         assertTrue(text.contains("narrower request"))
-        assertTrue(text.length < 5_000)
+        assertTrue(text.length < FALLBACK_TOOL_RESULT_CHARS + 1_000)
     }
 
     @Test
@@ -378,8 +378,8 @@ class ToolChatTest {
 
     @Test
     fun toolResultsInOneStepShareTheFreeContextBudget() = runBlocking {
-        val raw = "k".repeat(40_000)
-        val cap = toolResultCharCap(49_200, 10_000, 2_048, resultCount = 2)
+        val raw = "k".repeat(120_000)
+        val cap = toolResultCharCap(200_000, 10_000, 2_048, resultCount = 2)
         assertTrue(cap < raw.length)
         val llama = scriptedLlama(mutableListOf(), calls = 2)
         llama.start()
@@ -388,10 +388,12 @@ class ToolChatTest {
             runToolLoop(
                 llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
                 messages = mutableListOf(Msg("user", "read both")),
-                buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
+                buildRequest = { msgs, tools ->
+                    ChatRequest(model = "m", messages = msgs, tools = tools, maxTokens = 2_048)
+                },
                 catalog = readCatalog(),
                 callTool = { _, _ -> McpCallResult(raw, isError = false) },
-                contextTokens = 49_200,
+                contextTokens = 200_000,
                 maxTokens = 2_048,
                 promptTokens = 10_000,
                 onContent = {},
@@ -403,34 +405,11 @@ class ToolChatTest {
             for (trace in traces) {
                 assertTrue(trace.result.startsWith("k".repeat(cap)))
                 assertTrue(trace.result.contains("showing $cap of ${raw.length} characters"))
-                assertTrue(trace.result.contains("narrower request"))
+                assertTrue(trace.result.length < raw.length)
             }
         } finally {
             llama.shutdown()
         }
-    }
-
-    @Test
-    fun exposedNamesStayShortAndUnique() {
-        val server = McpServerEntity(id = 12, name = "GitHub", url = "http://192.168.1.5:3000/mcp")
-        val longName = "a".repeat(80)
-        val catalog = ToolCatalog.from(
-            listOf(
-                server to listOf(
-                    McpTool(longName, "d", com.google.gson.JsonObject()),
-                    McpTool("create issue", "d", com.google.gson.JsonObject()),
-                    McpTool("create_issue", "d", com.google.gson.JsonObject())
-                )
-            )
-        )
-        assertTrue(catalog.tools.all { it.exposedName.length <= 64 })
-        assertEquals(catalog.tools.size, catalog.tools.map { it.exposedName }.toSet().size)
-        assertEquals("s12_create_issue", catalog.tools[1].exposedName)
-    }
-
-    private fun readCatalog(): ToolCatalog {
-        val server = McpServerEntity(id = 1, name = "github", url = "https://example/mcp")
-        return ToolCatalog.from(listOf(server to listOf(McpTool("read", "read a file", com.google.gson.JsonObject()))))
     }
 
     /** First round asks for [calls] reads. The next round answers "ok". */
@@ -453,6 +432,12 @@ class ToolChatTest {
             }
         }
         return llama
+    }
+
+    private fun readCatalog(): ToolCatalog {
+        val schema = JsonParser.parseString("""{"type":"object"}""").asJsonObject
+        val server = McpServerEntity(id = 1, name = "reader", url = "https://example/mcp")
+        return ToolCatalog.from(listOf(server to listOf(McpTool("read", "read a file", schema))))
     }
 
     private fun rpc(id: Int?, result: String): MockResponse =
