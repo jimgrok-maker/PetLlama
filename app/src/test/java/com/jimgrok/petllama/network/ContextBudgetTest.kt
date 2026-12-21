@@ -41,13 +41,13 @@ class ContextBudgetTest {
     }
 
     @Test
-    fun unknownContextKeepsThe4000CharacterFallback() {
+    fun unknownContextKeepsTheFallback() {
         assertEquals(FALLBACK_TOOL_RESULT_CHARS, toolResultCharCap(null, 18_400, 2_048))
         assertEquals(FALLBACK_TOOL_RESULT_CHARS, toolResultCharCap(0, 0, null))
-        val raw = "b".repeat(5_000)
+        val raw = "b".repeat(FALLBACK_TOOL_RESULT_CHARS + 1_000)
         val cut = capToolResult(raw)
-        assertTrue(cut.startsWith("b".repeat(4_000)))
-        assertTrue(cut.contains("showing 4000 of 5000 characters"))
+        assertTrue(cut.startsWith("b".repeat(FALLBACK_TOOL_RESULT_CHARS)))
+        assertTrue(cut.contains("showing ${FALLBACK_TOOL_RESULT_CHARS} of ${raw.length} characters"))
         assertTrue(cut.contains("call this tool again with a narrower request"))
         assertFalse(cut.contains(raw))
     }
@@ -71,9 +71,9 @@ class ContextBudgetTest {
     }
 
     @Test
-    fun toolResultCapFloorsAt4000WhenThatStillFits() {
-        // 40% of the free tokens is under 4,000 characters, but the free space can hold 4,000.
-        val cap = toolResultCharCap(contextTokens = 10_000, promptTokens = 6_000, maxTokens = 2_000)
+    fun toolResultCapFloorsAtMinWhenThatStillFits() {
+        // 60% of the free tokens is under the min, but the free space can still hold the min.
+        val cap = toolResultCharCap(contextTokens = 20_000, promptTokens = 4_000, maxTokens = 2_000)
         assertEquals(MIN_TOOL_RESULT_CHARS, cap)
     }
 
