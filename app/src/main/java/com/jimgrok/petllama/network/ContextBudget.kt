@@ -6,15 +6,15 @@ package com.jimgrok.petllama.network
  */
 internal const val CHARS_PER_TOKEN = 4
 
-/** One step's tool results may use this share of the free context. 2/5 is 40%. */
-internal const val TOOL_RESULT_FREE_NUMERATOR = 2
+/** One step's tool results may use this share of the free context. 3/5 is 60%. */
+internal const val TOOL_RESULT_FREE_NUMERATOR = 3
 internal const val TOOL_RESULT_FREE_DENOMINATOR = 5
 
 /** Latest tool result is not cut below this when the free context can still hold it. */
-internal const val MIN_TOOL_RESULT_CHARS = 4_000
+internal const val MIN_TOOL_RESULT_CHARS = 50_000
 
-/** Cap used when the context length is unknown. Same as the old fixed cap. */
-internal const val FALLBACK_TOOL_RESULT_CHARS = 4_000
+/** Cap used when the context length is unknown. */
+internal const val FALLBACK_TOOL_RESULT_CHARS = 50_000
 
 /** Reply room kept when max tokens is Auto and 15% of the context is smaller than this. */
 internal const val AUTO_REPLY_RESERVE_TOKENS = 2_048
@@ -78,9 +78,9 @@ internal fun estimatePromptTokens(messages: List<Msg>): Int {
 
 /**
  * Character cap for the tool results that arrive in one step.
- * Unknown context keeps the 4,000-character fallback.
- * Otherwise the step may use about 40% of the free tokens, split across
- * [resultCount] results. The cap is at least 4,000 characters when that
+ * Unknown context keeps the fallback.
+ * Otherwise the step may use about 60% of the free tokens, split across
+ * [resultCount] results. The cap is at least 50,000 characters when that
  * still fits, and it never grows past the free space for that result.
  */
 internal fun toolResultCharCap(

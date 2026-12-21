@@ -1,7 +1,8 @@
 package com.jimgrok.petllama.network
 
-/** How much of an old tool result later rounds and later turns may see. */
-internal const val HISTORY_TOOL_CHARS = 500
+/** How much of an old tool result later rounds and later turns may see.
+ * Raised so large source files stay available with a 512k context window. */
+internal const val HISTORY_TOOL_CHARS = 100_000
 
 /**
  * Fallback cut for one user or assistant message when the context length
