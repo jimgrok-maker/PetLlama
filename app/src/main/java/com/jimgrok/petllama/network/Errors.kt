@@ -22,6 +22,8 @@ fun Throwable.toUserMessage(): String {
             "This chat is longer than the model can hold. Tap Compact, or leave Auto-compact on, and try again. ($detail)"
         "connection abort" in lower || "econnaborted" in lower || "connection reset" in lower ->
             "The connection dropped while the model was still working. Messages and tool results above were kept. ($detail)"
+        "timeout" in lower || "timed out" in lower ->
+            "The server went quiet for too long. Messages above were kept. Try again."
         else -> detail
     }
 }

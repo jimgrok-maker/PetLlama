@@ -7,6 +7,9 @@ import com.google.gson.JsonParser
 import com.jimgrok.petllama.data.McpServerEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -142,6 +145,28 @@ class McpClient(
     }
 
     private suspend fun rpc(method: String, params: JsonElement?, notification: Boolean = false): JsonObject? {
+        return try {
+            rpcOnce(method, params, notification)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: McpException) {
+            // Streamable HTTP answers 404 when the session expired. Re-initialize once.
+            if (!ready || !isMcpSessionLost(e.message.orEmpty())) throw e
+            dropSession()
+            ensureReady()
+            rpcOnce(method, params, notification)
+        }
+    }
+
+    private fun dropSession() {
+        ready = false
+        sessionId = null
+        val call = streamCall
+        streamCall = null
+        if (call != null) cancelAwayFromCaller(call)
+    }
+
+    private suspend fun rpcOnce(method: String, params: JsonElement?, notification: Boolean = false): JsonObject? {
         if (closed) throw McpException("MCP client is closed")
         val id = if (notification) null else nextId++
         val body = JsonObject().apply {
@@ -164,6 +189,10 @@ class McpClient(
             throw McpException("${server.name} $method failed: ${e.explain()}")
         }
         response.use { resp ->
+            val cancelClose = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) closeAwayFromCaller(resp)
+            }
+            try {
             rememberSession(resp)
             if (resp.code == 202 || resp.code == 204) return null
             if (!resp.isSuccessful) {
@@ -180,6 +209,9 @@ class McpClient(
             } catch (e: McpException) {
                 throw e
             } catch (e: Exception) {
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("MCP call cancelled")
+                }
                 throw McpException("Could not read $method from ${server.name}: ${e.explain()}")
             }
             if (id == null) {
@@ -200,6 +232,9 @@ class McpClient(
                 throw McpException("$method result from ${server.name} was not a JSON object")
             }
             return result.asJsonObject
+            } finally {
+                cancelClose?.dispose()
+            }
         }
     }
 
@@ -338,10 +373,15 @@ class McpClient(
             }
         }
 
+        internal const val MCP_CONNECT_TIMEOUT_SEC = 8L
+        internal const val MCP_READ_TIMEOUT_MINUTES = 5L
+        internal const val MCP_WRITE_TIMEOUT_SEC = 60L
+
         private val defaultHttp: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(90, TimeUnit.SECONDS)
+                .connectTimeout(MCP_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .readTimeout(MCP_READ_TIMEOUT_MINUTES, TimeUnit.MINUTES)
+                .writeTimeout(MCP_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
                 .build()
         }
     }
@@ -400,6 +440,15 @@ private fun readSse(source: BufferedSource, expectId: Int?): List<JsonElement> {
         throw e
     }
     return found
+}
+
+/** True when a ready MCP session should be thrown away and initialized again. */
+internal fun isMcpSessionLost(message: String): Boolean {
+    val lower = message.lowercase()
+    if ("http 404" in lower) return true
+    if ("session" !in lower) return false
+    return listOf("expired", "invalid", "missing", "not found", "unknown", "http 400", "http 401")
+        .any { it in lower }
 }
 
 private fun parseJson(payload: String): JsonElement? =

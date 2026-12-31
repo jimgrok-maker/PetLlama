@@ -303,8 +303,7 @@ fun ChatScreen(
                 onInputChange = { input = it },
                 streaming = state.streaming || state.compacting,
                 onSend = {
-                    vm.send(input)
-                    input = ""
+                    if (vm.send(input)) input = ""
                 },
                 onStop = { vm.stop() }
             )

@@ -3,7 +3,10 @@ package com.jimgrok.petllama.network
 import com.google.gson.JsonParser
 import com.jimgrok.petllama.data.McpServerEntity
 import com.jimgrok.petllama.data.ServerEntity
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -221,7 +224,7 @@ class ToolChatTest {
             val mcpServer = McpServerEntity(id = 1, name = "Ping", url = mcp.url("/mcp").toString().trimEnd('/'))
             val catalog = ToolCatalog.from(listOf(mcpServer to McpClient(mcpServer).listTools()))
             val text = StringBuilder()
-            runToolLoop(
+            val result = runToolLoop(
                 llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
                 messages = mutableListOf(Msg("user", "go")),
                 buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
@@ -237,6 +240,7 @@ class ToolChatTest {
             assertEquals(2, rounds)
             assertFalse(bodies.last().contains("\"tools\""))
             assertEquals("done", text.toString())
+            assertTrue(result.hitToolLimit)
         } finally {
             llama.shutdown()
             mcp.shutdown()
@@ -514,6 +518,77 @@ class ToolChatTest {
         } finally {
             llama.shutdown()
         }
+    }
+
+    @Test
+    fun oneToolFailureDoesNotStopTheLoop() = runBlocking {
+        val bodies = mutableListOf<String>()
+        val llama = scriptedLlama(bodies)
+        llama.start()
+        try {
+            val traces = mutableListOf<ToolTrace>()
+            val result = runToolLoop(
+                llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                messages = mutableListOf(Msg("user", "read")),
+                buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
+                catalog = readCatalog(),
+                callTool = { _, _ -> throw McpException("github is down") },
+                onContent = {},
+                onRoundDone = {},
+                onToolStart = { _, _, _ -> },
+                onToolResult = { traces += it }
+            )
+            assertEquals(1, traces.size)
+            assertTrue(traces.single().isError)
+            assertTrue(traces.single().result.contains("github is down"))
+            assertFalse(result.hitToolLimit)
+            assertEquals(2, bodies.size)
+        } finally {
+            llama.shutdown()
+        }
+    }
+
+    @Test
+    fun cancellingDuringAToolCallStopsWithoutAResult() = runBlocking {
+        val bodies = mutableListOf<String>()
+        val llama = scriptedLlama(bodies)
+        llama.start()
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        try {
+            var results = 0
+            val job = launch {
+                runToolLoop(
+                    llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                    messages = mutableListOf(Msg("user", "read")),
+                    buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
+                    catalog = readCatalog(),
+                    callTool = { _, _ ->
+                        started.complete(Unit)
+                        release.await()
+                        McpCallResult("late", isError = false)
+                    },
+                    onContent = {},
+                    onRoundDone = {},
+                    onToolStart = { _, _, _ -> },
+                    onToolResult = { results++ }
+                )
+            }
+            withTimeout(5_000) { started.await() }
+            job.cancel()
+            job.join()
+            assertEquals(0, results)
+            assertTrue(job.isCancelled)
+        } finally {
+            release.complete(Unit)
+            llama.shutdown()
+        }
+    }
+
+    @Test
+    fun shortToolErrorKeepsTheFirstLine() {
+        val text = shortToolError(RuntimeException("first line\nsecond line"))
+        assertEquals("first line", text)
     }
 
     /** First round asks for [calls] reads. The next round answers "ok". */
