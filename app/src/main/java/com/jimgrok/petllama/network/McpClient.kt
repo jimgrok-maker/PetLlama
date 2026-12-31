@@ -477,9 +477,37 @@ private fun JsonArray?.toText(): String {
         val type = obj.get("type")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
         when (type) {
             "text", null -> obj.get("text")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+            "resource" -> embeddedResourceText(obj)
             else -> obj.toString()
         }
     }.trim()
+}
+
+/**
+ * GitHub file reads arrive as an embedded resource, not as a text item.
+ * Plain [resource.text] is the file. A blob is decoded when it is UTF-8 text.
+ * Anything else becomes a short placeholder so the model does not see escaped JSON.
+ */
+private fun embeddedResourceText(obj: JsonObject): String {
+    val resource = obj.get("resource")?.takeIf { it.isJsonObject }?.asJsonObject
+        ?: return obj.toString()
+    val text = resource.get("text")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+    if (!text.isNullOrEmpty()) return text
+    val blob = resource.get("blob")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+    val mime = resource.get("mimeType")?.takeIf { it.isJsonPrimitive }?.asString ?: "application/octet-stream"
+    if (blob.isNullOrEmpty()) return "[embedded resource $mime, 0 bytes]"
+    val bytes = runCatching { java.util.Base64.getDecoder().decode(blob) }.getOrNull()
+    val decoded = bytes?.let { utf8TextOrNull(it) }
+    if (decoded != null) return decoded
+    val size = bytes?.size ?: blob.length
+    return "[embedded resource $mime, $size bytes]"
+}
+
+/** UTF-8 text, or null when the bytes are not valid text. */
+internal fun utf8TextOrNull(bytes: ByteArray): String? {
+    if (bytes.any { it == 0.toByte() }) return null
+    val text = String(bytes, Charsets.UTF_8)
+    return if (text.toByteArray(Charsets.UTF_8).contentEquals(bytes)) text else null
 }
 
 private fun JsonElement.asObjectOrNull(): JsonObject? = if (isJsonObject) asJsonObject else null

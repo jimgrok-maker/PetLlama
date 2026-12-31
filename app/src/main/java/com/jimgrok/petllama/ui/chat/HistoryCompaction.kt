@@ -6,6 +6,7 @@ import com.jimgrok.petllama.network.capHistoryText
 import com.jimgrok.petllama.network.freeContextTokens
 import com.jimgrok.petllama.network.messageCharCap
 import com.jimgrok.petllama.network.tokensToChars
+import com.jimgrok.petllama.network.fitToolResultsToBudget
 import com.jimgrok.petllama.network.toolHistoryNote
 
 /** How many recent user turns stay verbatim after Compact. */
@@ -92,7 +93,7 @@ internal fun outgoingMessages(
         }
     }
     if (!dateTimeNote.isNullOrBlank()) msgs += Msg("system", dateTimeNote)
-    return msgs
+    return fitToolResultsToBudget(msgs, contextTokens, maxTokens)
 }
 
 private fun assistantHistoryMessage(
