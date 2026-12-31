@@ -5,7 +5,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [ServerEntity::class, ConversationEntity::class, MessageEntity::class, McpServerEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class PetLlamaDatabase : RoomDatabase() {

@@ -30,6 +30,7 @@ import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.ToolCatalog
 import com.jimgrok.petllama.network.effectiveContextLength
 import com.jimgrok.petllama.network.explain
+import com.jimgrok.petllama.network.isContextLengthError
 import com.jimgrok.petllama.network.ReasoningChoice
 import com.jimgrok.petllama.network.parseContextSize
 import com.jimgrok.petllama.network.pickModelContextLength
@@ -299,11 +300,11 @@ class ChatViewModel : ViewModel() {
     fun openConversation(id: Long) {
         streamJob?.cancel()
         viewModelScope.launch {
-            val msgs = withContext(Dispatchers.IO) { Db.conversations.messagesFor(id) }
-            _state.update {
-                it.copy(
-                    activeConversationId = id,
-                    messages = msgs.map { m ->
+            val loaded = withContext(Dispatchers.IO) {
+                Db.conversations.messagesFor(id) to Db.conversations.getById(id)
+            }
+            val msgs = loaded.first
+            val ui = msgs.map { m ->
                         UiMessage(
                             id = m.id,
                             role = m.role,
@@ -315,11 +316,15 @@ class ChatViewModel : ViewModel() {
                             omittedFromModel = m.omittedFromModel,
                             isSummary = m.isSummary
                         )
-                    },
+                    }
+            _state.update {
+                it.copy(
+                    activeConversationId = id,
+                    messages = ui,
                     streaming = false,
                     error = null,
                     toolNotice = null,
-                    usedTokens = null,
+                    usedTokens = loaded.second?.usedTokens?.takeIf { it > 0 } ?: estimateUsedTokens(ui).takeIf { it > 0 },
                     tokensPerSecond = null,
                     promptPerSecond = null,
                     speedLive = false
@@ -431,9 +436,22 @@ class ChatViewModel : ViewModel() {
         }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
+                val droppingSummary = _state.value.messages.any { it.id in dropIds && it.isSummary } ||
+                    withContext(Dispatchers.IO) {
+                        Db.conversations.messagesFor(convId).any { it.id in dropIds && it.isSummary }
+                    }
                 if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
+                if (droppingSummary) Db.conversations.clearOmitted(convId)
+                droppingSummary
+            }.also { droppingSummary ->
+                if (droppingSummary) {
+                    _state.update { st ->
+                        st.copy(messages = st.messages.map { it.copy(omittedFromModel = false) })
+                    }
+                }
             }
-            launchSendJob(newText, reuseExistingUser = false, presetConvId = convId)
+            val auto = needsAutoCompact(_state.value)
+            launchSendJob(newText, reuseExistingUser = false, presetConvId = convId, autoCompactFirst = auto)
         }
     }
 
@@ -458,12 +476,13 @@ class ChatViewModel : ViewModel() {
             withContext(Dispatchers.IO) {
                 if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
             }
-            launchSendJob(lastUser.content, reuseExistingUser = true, presetConvId = convId)
+            val auto = needsAutoCompact(_state.value)
+            launchSendJob(lastUser.content, reuseExistingUser = true, presetConvId = convId, autoCompactFirst = auto)
         }
     }
 
     fun continueReply() {
-        if (_state.value.streaming) return
+        if (_state.value.streaming || _state.value.compacting) return
         send("Continue.")
     }
 
@@ -491,6 +510,15 @@ class ChatViewModel : ViewModel() {
                 usedTokens = stats.usedTokens?.takeIf { it > 0 } ?: st.usedTokens,
                 speedLive = stats.predictedPerSecond == null
             )
+        }
+        stats.usedTokens?.takeIf { it > 0 }?.let { persistUsedTokens(it) }
+    }
+
+    private fun persistUsedTokens(tokens: Int) {
+        val convId = _state.value.activeConversationId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val conv = Db.conversations.getById(convId) ?: return@launch
+            Db.conversations.update(conv.copy(usedTokens = tokens))
         }
     }
 
@@ -611,7 +639,8 @@ class ChatViewModel : ViewModel() {
             text,
             reuseExistingUser = false,
             presetConvId = _state.value.activeConversationId,
-            autoCompactFirst = auto
+            autoCompactFirst = auto,
+            saveUserFirst = auto
         )
     }
 
@@ -637,16 +666,29 @@ class ChatViewModel : ViewModel() {
      * and inserts one summary card ahead of the last couple of turns.
      * Returns false when there is nothing to compact or the summary fails.
      */
-    private suspend fun compactConversation(): Boolean {
+    private fun rebuildOutgoing(): List<Msg> {
+        val s = _state.value
+        return outgoingMessages(
+            s.messages,
+            s.systemPrompt,
+            contextTokens = s.contextSize,
+            promptTokens = s.usedTokens,
+            maxTokens = s.maxTokens,
+            preserveThinking = s.preserveThinking,
+            dateTimeNote = if (s.includeCurrentDateTime) currentDateTimeNote() else null
+        )
+    }
+
+    private suspend fun compactConversation(stayStreaming: Boolean = false): Boolean {
         val s = _state.value
         val server = s.server
         if (server == null) {
-            _state.update { it.copy(compacting = false, streaming = false, error = "Pick a server first.") }
+            _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false, error = "Pick a server first.") }
             return false
         }
         val model = s.selectedModel.ifEmpty { s.models.firstOrNull()?.id }
         if (model == null) {
-            _state.update { it.copy(compacting = false, streaming = false, error = "No model loaded on this server.") }
+            _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false, error = "No model loaded on this server.") }
             return false
         }
         val omit = messagesToOmit(s.messages)
@@ -656,41 +698,63 @@ class ChatViewModel : ViewModel() {
         }
         val convId = s.activeConversationId
         if (convId == null) {
-            _state.update { it.copy(compacting = false, streaming = false) }
+            _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false) }
             return false
         }
         _state.update { it.copy(compacting = true, error = null) }
         try {
             val choice = summaryReasoningChoice(s.reasoningChoices)
-            val request = ChatRequest(
-                model = model,
-                messages = summaryRequestMessages(
-                    outgoingMessages(
-                        s.messages,
-                        s.systemPrompt,
-                        limit = 40,
-                        contextTokens = s.contextSize,
-                        promptTokens = s.usedTokens,
-                        maxTokens = s.maxTokens,
-                        preserveThinking = s.preserveThinking,
-                        dateTimeNote = if (s.includeCurrentDateTime) currentDateTimeNote() else null
-                    )
+            var history = fitSummaryMessages(
+                outgoingMessages(
+                    s.messages,
+                    s.systemPrompt,
+                    contextTokens = s.contextSize,
+                    promptTokens = s.usedTokens,
+                    maxTokens = SUMMARY_MAX_TOKENS,
+                    preserveThinking = s.preserveThinking,
+                    dateTimeNote = if (s.includeCurrentDateTime) currentDateTimeNote() else null
                 ),
-                stream = true,
-                temperature = 0.2f,
-                topP = s.topP,
-                maxTokens = null
-            ).withReasoning(choice)
-            val summaryText = StringBuilder()
-            LlamaClient(server).streamChat(request).collect { event ->
-                if (event is StreamEvent.Content) summaryText.append(event.text)
+                s.contextSize,
+                SUMMARY_MAX_TOKENS
+            )
+            var summary = ""
+            var lastError: Exception? = null
+            for (attempt in 0 until 3) {
+                val request = ChatRequest(
+                    model = model,
+                    messages = summaryRequestMessages(history),
+                    stream = true,
+                    temperature = 0.2f,
+                    topP = s.topP,
+                    maxTokens = SUMMARY_MAX_TOKENS
+                ).withReasoning(choice)
+                val summaryText = StringBuilder()
+                val reasoningText = StringBuilder()
+                try {
+                    LlamaClient(server).streamChat(request).collect { event ->
+                        when (event) {
+                            is StreamEvent.Content -> summaryText.append(event.text)
+                            is StreamEvent.Reasoning -> reasoningText.append(event.text)
+                            else -> Unit
+                        }
+                    }
+                    summary = summaryAnswer(summaryText.toString(), reasoningText.toString())
+                    lastError = null
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    if (!isContextLengthError(e.explain()) || attempt == 2) throw e
+                    history = fitSummaryMessages(history.drop(1), s.contextSize, SUMMARY_MAX_TOKENS)
+                }
             }
-            val summary = summaryText.toString().trim()
+            lastError?.let { throw it }
             if (summary.isBlank()) {
                 _state.update {
                     it.copy(
                         compacting = false,
-                        streaming = false,
+                        streaming = if (stayStreaming) it.streaming else false,
                         error = "The model returned an empty summary, so the chat was left as it is."
                     )
                 }
@@ -702,8 +766,8 @@ class ChatViewModel : ViewModel() {
                 val rows = Db.conversations.messagesFor(convId)
                 val firstKeep = rows.firstOrNull { it.id !in omitSet && !it.omittedFromModel }
                 val at = (firstKeep?.createdAt ?: System.currentTimeMillis()) - 1
-                Db.conversations.markOmitted(omit)
-                Db.conversations.insertMessage(
+                Db.conversations.compactMessages(
+                    omit,
                     MessageEntity(
                         conversationId = convId,
                         role = "user",
@@ -721,14 +785,16 @@ class ChatViewModel : ViewModel() {
                 val idx = marked.indexOfFirst { !it.omittedFromModel && !it.isSummary }
                 val next = marked.toMutableList()
                 if (idx < 0) next += card else next.add(idx, card)
-                st.copy(messages = next, compacting = false)
+                val estimated = estimateUsedTokens(next).takeIf { it > 0 }
+                st.copy(messages = next, compacting = false, usedTokens = estimated)
             }
+            _state.value.usedTokens?.let { persistUsedTokens(it) }
             return true
         } catch (e: CancellationException) {
-            _state.update { it.copy(compacting = false, streaming = false) }
+            _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false) }
             throw e
         } catch (e: Exception) {
-            _state.update { it.copy(compacting = false, streaming = false, error = e.toUserMessage()) }
+            _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false, error = e.toUserMessage()) }
             return false
         }
     }
@@ -737,7 +803,8 @@ class ChatViewModel : ViewModel() {
         text: String,
         reuseExistingUser: Boolean,
         presetConvId: Long?,
-        autoCompactFirst: Boolean = false
+        autoCompactFirst: Boolean = false,
+        saveUserFirst: Boolean = false
     ) {
         val s = _state.value
         val server = s.server
@@ -754,12 +821,6 @@ class ChatViewModel : ViewModel() {
         stopAllowedAtElapsedMs = SystemClock.elapsedRealtime() + 300L
         streamJob?.cancel()
         streamJob = generationScope.launch {
-            if (autoCompactFirst) {
-                _state.update { it.copy(streaming = false, compacting = true) }
-                val ok = compactConversation()
-                if (!ok || !isActive) return@launch
-                _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
-            }
             val convId = presetConvId ?: withContext(Dispatchers.IO) {
                 val id = Db.conversations.insert(
                     ConversationEntity(serverId = server.id, model = model)
@@ -770,7 +831,27 @@ class ChatViewModel : ViewModel() {
                 id
             }
 
-            if (!reuseExistingUser) {
+            if (saveUserFirst && !reuseExistingUser) {
+                val userMsg = MessageEntity(conversationId = convId, role = "user", content = text)
+                val mid = persistMessage(userMsg)
+                _state.update { st ->
+                    val nextMsgs = if (st.activeConversationId == convId || st.activeConversationId == null) {
+                        st.messages + UiMessage(mid, "user", text)
+                    } else {
+                        st.messages
+                    }
+                    st.copy(messages = nextMsgs, activeConversationId = st.activeConversationId ?: convId)
+                }
+            }
+
+            if (autoCompactFirst) {
+                _state.update { it.copy(streaming = false, compacting = true) }
+                val ok = compactConversation()
+                if (!ok || !isActive) return@launch
+                _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
+            }
+
+            if (!reuseExistingUser && !saveUserFirst) {
                 val userMsg = MessageEntity(conversationId = convId, role = "user", content = text)
                 val mid = persistMessage(userMsg)
                 _state.update { st ->
@@ -810,6 +891,14 @@ class ChatViewModel : ViewModel() {
                     contextTokens = s.contextSize,
                     maxTokens = s.maxTokens,
                     promptTokens = s.usedTokens,
+                    beforeRound = {
+                        if (!needsAutoCompact(_state.value)) null
+                        else if (compactConversation(stayStreaming = true)) rebuildOutgoing() else null
+                    },
+                    recoverContext = {
+                        if (messagesToOmit(_state.value.messages).isEmpty()) null
+                        else if (compactConversation(stayStreaming = true)) rebuildOutgoing() else null
+                    },
                     catalog = catalog,
                     callTool = { exposed: ExposedTool, args: String ->
                         val mcp = sessions.getOrPut(exposed.server.id) { McpClient(exposed.server) }

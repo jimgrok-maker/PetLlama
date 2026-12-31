@@ -94,6 +94,10 @@ suspend fun runToolLoop(
     contextTokens: Int? = null,
     maxTokens: Int? = null,
     promptTokens: Int? = null,
+    /** Called before each model round. A returned list replaces the request history. */
+    beforeRound: suspend () -> List<Msg>? = { null },
+    /** Called once when the server says the prompt does not fit. A returned list is retried. */
+    recoverContext: suspend () -> List<Msg>? = { null },
     onContent: (String) -> Unit,
     onContentRevised: (String) -> Unit = {},
     onMetrics: (CompletionStats) -> Unit = {},
@@ -108,6 +112,12 @@ suspend fun runToolLoop(
     var truncatedByLimit = false
     var meteredPrompt = promptTokens?.takeIf { it > 0 }
     while (true) {
+        if (executed > 0) {
+            beforeRound()?.let { rebuilt ->
+                messages.clear()
+                messages.addAll(rebuilt)
+            }
+        }
         val toolsAvailable = catalog != null && catalog.tools.isNotEmpty()
         val underLimit = toolsAvailable && executed < limit
         val tools = if (underLimit) catalog?.toOpenAiTools() else null
@@ -155,6 +165,15 @@ suspend fun runToolLoop(
                 if (attempt == 0 && streamTokensOrCalls == 0 && isTransientNetworkError(e)) {
                     attempt++
                     continue
+                }
+                if (attempt == 0 && streamTokensOrCalls == 0 && isContextLengthError(e.explain())) {
+                    val rebuilt = recoverContext()
+                    if (rebuilt != null) {
+                        messages.clear()
+                        messages.addAll(rebuilt)
+                        attempt++
+                        continue
+                    }
                 }
                 throw e
             }

@@ -4,6 +4,8 @@ import com.jimgrok.petllama.network.HISTORY_TOOL_CHARS
 import com.jimgrok.petllama.network.Msg
 import com.jimgrok.petllama.network.messageCharCap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OutgoingMessagesTest {
@@ -117,11 +119,17 @@ class OutgoingMessagesTest {
     }
 
     @Test
-    fun onlyTheMostRecentMessagesAreKept() {
-        val history = (1..25).map { UiMessage(it.toLong(), "user", "m$it") }
-        val msgs = outgoingMessages(history, systemPrompt = "", limit = 20)
-        assertEquals(20, msgs.size)
-        assertEquals("m6", msgs.first().content)
-        assertEquals("m25", msgs.last().content)
+    fun aTightBudgetDropsOldestMessagesAndKeepsTheLatestUserTurn() {
+        val history = (1..8).map { UiMessage(it.toLong(), "user", "m$it-" + "x".repeat(2_000)) }
+        val msgs = outgoingMessages(
+            history,
+            systemPrompt = "",
+            contextTokens = 2_000,
+            promptTokens = 100,
+            maxTokens = 512
+        )
+        assertTrue(msgs.size < history.size)
+        assertEquals(history.last().content, msgs.last().content)
+        assertFalse(msgs.any { it.content == history.first().content })
     }
 }

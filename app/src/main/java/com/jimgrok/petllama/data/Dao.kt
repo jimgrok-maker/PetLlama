@@ -74,6 +74,16 @@ interface ConversationDao {
     @Query("UPDATE messages SET omittedFromModel = 1 WHERE id IN (:ids)")
     suspend fun markOmitted(ids: List<Long>)
 
+    @Query("UPDATE messages SET omittedFromModel = 0 WHERE conversationId = :conversationId AND omittedFromModel = 1")
+    suspend fun clearOmitted(conversationId: Long)
+
+    /** Marks the compacted rows and stores the summary as one step. */
+    @Transaction
+    suspend fun compactMessages(omit: List<Long>, summary: MessageEntity): Long {
+        if (omit.isNotEmpty()) markOmitted(omit)
+        return insertMessage(summary)
+    }
+
     /** Removes the conversation and the messages that belong to it. */
     @Transaction
     suspend fun deleteConversation(conversation: ConversationEntity) {

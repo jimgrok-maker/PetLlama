@@ -471,6 +471,51 @@ class ToolChatTest {
         assertTrue(requestCharCount(fitted) <= budget)
     }
 
+    @Test
+    fun aContextLengthErrorCompactsOnceAndRetries() = runBlocking {
+        val bodies = mutableListOf<String>()
+        val llama = MockWebServer()
+        var round = 0
+        llama.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                bodies += request.body.readUtf8()
+                round++
+                if (round == 1) {
+                    return MockResponse().setResponseCode(400)
+                        .setBody("request exceeds the available context size")
+                }
+                return MockResponse().setBody(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                )
+            }
+        }
+        llama.start()
+        try {
+            var recovered = false
+            runToolLoop(
+                llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                messages = mutableListOf(Msg("user", "a".repeat(100))),
+                buildRequest = { msgs, tools -> ChatRequest(model = "m", messages = msgs, tools = tools) },
+                catalog = null,
+                callTool = { _, _ -> McpCallResult("", isError = false) },
+                recoverContext = {
+                    recovered = true
+                    listOf(Msg("user", "short"))
+                },
+                onContent = {},
+                onRoundDone = {},
+                onToolStart = { _, _, _ -> },
+                onToolResult = {}
+            )
+            assertTrue(recovered)
+            assertEquals(2, bodies.size)
+            assertTrue(bodies[1].contains("short"))
+            assertFalse(bodies[1].contains("a".repeat(100)))
+        } finally {
+            llama.shutdown()
+        }
+    }
+
     /** First round asks for [calls] reads. The next round answers "ok". */
     private fun scriptedLlama(bodies: MutableList<String>, calls: Int = 1): MockWebServer {
         val llama = MockWebServer()

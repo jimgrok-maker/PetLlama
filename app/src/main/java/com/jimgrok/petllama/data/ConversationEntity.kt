@@ -11,7 +11,9 @@ data class ConversationEntity(
     val model: String,
     val title: String = "New chat",
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    /** Last context-meter count for this chat. Null until a reply reports one. */
+    val usedTokens: Int? = null
 )
 
 @Entity(tableName = "messages")

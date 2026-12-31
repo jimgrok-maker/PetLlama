@@ -53,10 +53,17 @@ object Db {
         }
     }
 
+    /** Last context count, so reopening a chat can show the meter and auto-compact. */
+    private val MIGRATION_5_6 = object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `conversations` ADD COLUMN `usedTokens` INTEGER")
+        }
+    }
+
     fun init(context: Context) {
         if (this::db.isInitialized) return
         db = Room.databaseBuilder(context, PetLlamaDatabase::class.java, "petllama.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
             .fallbackToDestructiveMigration()
             .build()
     }
