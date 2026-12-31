@@ -121,7 +121,8 @@ suspend fun runToolLoop(
             partials.clear()
             var streamTokensOrCalls = 0
             try {
-                llama.streamChat(buildRequest(messages, tools)).collect { event ->
+                val requestMessages = fitToolResultsToBudget(messages, contextTokens, maxTokens)
+                llama.streamChat(buildRequest(requestMessages, tools)).collect { event ->
                     when (event) {
                         is StreamEvent.Content -> {
                             streamTokensOrCalls++
@@ -242,7 +243,6 @@ suspend fun runToolLoop(
                 )
             )
             messages += Msg(role = "tool", content = text, toolCallId = call.id)
-            shrinkOlderToolResults(messages)
         }
         executed += batch.size
     }

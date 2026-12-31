@@ -164,6 +164,46 @@ class McpClientTest {
     }
 
     @Test
+    fun embeddedFileResourcesAreUnwrappedAsPlainText() = runBlocking {
+        val blob = java.util.Base64.getEncoder().encodeToString("hello\nworld".toByteArray())
+        val server = scripted(
+            "initialize" to """{"protocolVersion":"2025-06-18","serverInfo":{"name":"github"}}""",
+            "tools/call" to """{"content":[{"type":"resource","resource":{"uri":"repo://a.kt","mimeType":"text/plain","text":"fun main() {\n}\n"}}]}"""
+        )
+        server.start()
+        try {
+            val result = McpClient(serverEntity(server, id = 8)).callTool("get_file_contents", "{}")
+            assertEquals("fun main() {\n}", result.text)
+            assertFalse(result.text.contains("\\n"))
+        } finally {
+            server.shutdown()
+        }
+        val blobServer = scripted(
+            "initialize" to """{"protocolVersion":"2025-06-18","serverInfo":{"name":"github"}}""",
+            "tools/call" to """{"content":[{"type":"resource","resource":{"uri":"repo://b.txt","mimeType":"text/plain","blob":"$blob"}}]}"""
+        )
+        blobServer.start()
+        try {
+            val result = McpClient(serverEntity(blobServer, id = 9)).callTool("get_file_contents", "{}")
+            assertEquals("hello\nworld", result.text)
+        } finally {
+            blobServer.shutdown()
+        }
+        val binary = java.util.Base64.getEncoder().encodeToString(byteArrayOf(0, 1, 2, 3))
+        val binaryServer = scripted(
+            "initialize" to """{"protocolVersion":"2025-06-18","serverInfo":{"name":"github"}}""",
+            "tools/call" to """{"content":[{"type":"resource","resource":{"uri":"repo://c.bin","mimeType":"application/octet-stream","blob":"$binary"}}]}"""
+        )
+        binaryServer.start()
+        try {
+            val result = McpClient(serverEntity(binaryServer, id = 10)).callTool("get_file_contents", "{}")
+            assertEquals("[embedded resource application/octet-stream, 4 bytes]", result.text)
+        } finally {
+            binaryServer.shutdown()
+        }
+    }
+
+    @Test
     fun httpErrorBecomesAnMcpException() = runBlocking {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(401).setBody("denied"))

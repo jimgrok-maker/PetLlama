@@ -41,11 +41,30 @@ class OutgoingMessagesTest {
         assertEquals("search cats", msgs[0].content)
         assertEquals("user", msgs[1].role)
         val note = msgs[1].content.orEmpty()
-        assertEquals(true, note.startsWith("Tool result from Fetch / fetch (shortened for context):"))
+        assertEquals(true, note.startsWith("Tool result from Fetch / fetch:"))
         assertEquals(true, "characters left out" in note)
         assertEquals(false, page in note)
         assertEquals(false, "example.com" in note)
         assertEquals(Msg("assistant", "Three pages."), msgs[2])
+    }
+
+    @Test
+    fun aLargeContextKeepsTheWholeToolResult() {
+        val page = "A".repeat(HISTORY_TOOL_CHARS + 2_000)
+        val history = listOf(
+            UiMessage(1, "user", "read it"),
+            UiMessage(2, "tool", page, toolName = "github / get_file_contents"),
+            UiMessage(3, "assistant", "Here it is.")
+        )
+        val msgs = outgoingMessages(
+            history,
+            systemPrompt = "",
+            contextTokens = 524_000,
+            promptTokens = 20_000,
+            maxTokens = 2_048
+        )
+        assertEquals(true, msgs[1].content.orEmpty().contains(page))
+        assertEquals(false, "characters left out" in msgs[1].content.orEmpty())
     }
 
     @Test

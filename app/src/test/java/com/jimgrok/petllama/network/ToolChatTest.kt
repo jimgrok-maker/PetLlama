@@ -378,8 +378,8 @@ class ToolChatTest {
 
     @Test
     fun toolResultsInOneStepShareTheFreeContextBudget() = runBlocking {
-        val raw = "k".repeat(120_000)
         val cap = toolResultCharCap(200_000, 10_000, 2_048, resultCount = 2)
+        val raw = "k".repeat(cap + 10_000)
         assertTrue(cap < raw.length)
         val llama = scriptedLlama(mutableListOf(), calls = 2)
         llama.start()
@@ -410,6 +410,65 @@ class ToolChatTest {
         } finally {
             llama.shutdown()
         }
+    }
+
+    @Test
+    fun githubReadsInOneBatchStayWholeOnA524kContext() = runBlocking {
+        val files = (1..3).map { index -> "FILE$index-" + "k".repeat(120_000) }
+        val bodies = mutableListOf<String>()
+        val llama = scriptedLlama(bodies, calls = 3)
+        llama.start()
+        try {
+            var next = 0
+            val kept = mutableListOf<Msg>()
+            runToolLoop(
+                llama = LlamaClient(ServerEntity(name = "llama", url = llama.url("/").toString().trimEnd('/'))),
+                messages = mutableListOf(Msg("user", "read the files")).also { kept += it },
+                buildRequest = { msgs, tools ->
+                    kept.clear()
+                    kept += msgs
+                    ChatRequest(model = "m", messages = msgs, tools = tools, maxTokens = 2_048)
+                },
+                catalog = readCatalog(),
+                callTool = { _, _ ->
+                    val file = files[next]
+                    next++
+                    McpCallResult(file, isError = false)
+                },
+                contextTokens = 524_000,
+                maxTokens = 2_048,
+                promptTokens = 20_000,
+                onContent = {},
+                onRoundDone = {},
+                onToolStart = { _, _, _ -> },
+                onToolResult = {}
+            )
+            assertEquals(2, bodies.size)
+            for (file in files) {
+                assertTrue(bodies[1].contains(file))
+            }
+            assertEquals(files, kept.filter { it.role == "tool" }.map { it.content })
+        } finally {
+            llama.shutdown()
+        }
+    }
+
+    @Test
+    fun aSmallContextShortensTheOldestToolResultSoTheRequestFits() {
+        val older = "A".repeat(8_000)
+        val newer = "B".repeat(8_000)
+        val messages = listOf(
+            Msg("user", "read both"),
+            Msg("tool", older, toolCallId = "1"),
+            Msg("tool", newer, toolCallId = "2")
+        )
+        val fitted = fitToolResultsToBudget(messages, contextTokens = 3_000, maxTokens = 512)
+        assertEquals(older, messages[1].content)
+        assertEquals(newer, messages[2].content)
+        assertTrue(fitted[1].content.orEmpty().length < older.length)
+        assertTrue("earlier tool result shortened" in fitted[1].content.orEmpty())
+        val budget = promptCharBudget(3_000, 512)!!
+        assertTrue(requestCharCount(fitted) <= budget)
     }
 
     /** First round asks for [calls] reads. The next round answers "ok". */
