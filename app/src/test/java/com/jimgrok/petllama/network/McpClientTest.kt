@@ -2,6 +2,7 @@ package com.jimgrok.petllama.network
 
 import com.google.gson.JsonParser
 import com.jimgrok.petllama.data.McpServerEntity
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType
@@ -381,6 +382,127 @@ class McpClientTest {
             client.close()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun expiredSessionIsInitializedAgain() = runBlocking {
+        val server = MockWebServer()
+        var initializes = 0
+        var calls = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val json = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                val method = json.get("method").asString
+                return when (method) {
+                    "initialize" -> {
+                        initializes++
+                        jsonResult(json, """{"protocolVersion":"2025-06-18","serverInfo":{"name":"github"}}""")
+                            .setHeader("Mcp-Session-Id", "sess-$initializes")
+                    }
+                    "notifications/initialized" -> MockResponse().setResponseCode(202)
+                    "tools/call" -> {
+                        calls++
+                        if (request.getHeader("Mcp-Session-Id") == "sess-1") {
+                            MockResponse().setResponseCode(404).setBody("session expired")
+                        } else {
+                            jsonResult(json, """{"content":[{"type":"text","text":"recovered"}],"isError":false}""")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val client = McpClient(serverEntity(server, id = 4, bearer = ""))
+        try {
+            val result = client.callTool("get_file_contents", "{}")
+            assertEquals("recovered", result.text)
+            assertEquals(2, initializes)
+            assertEquals(2, calls)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun malformedSseEventIsSkippedWhenTheResultFollows() = runBlocking {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val json = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                val method = json.get("method").asString
+                val id = json.get("id")?.asInt ?: 1
+                return when (method) {
+                    "initialize" -> MockResponse()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setHeader("Mcp-Session-Id", "s")
+                        .setBody(
+                            "data: {not-json\n\n" +
+                                "data: {\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"x\"}}}\n\n"
+                        )
+                    "notifications/initialized" -> MockResponse().setResponseCode(202)
+                    "tools/list" -> jsonResult(json, """{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}""")
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        val client = McpClient(serverEntity(server, id = 5, bearer = ""))
+        try {
+            assertEquals(1, client.describe().toolCount)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun cancellingASlowToolReadDoesNotWaitForTheBody() = runBlocking {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val json = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                val method = json.get("method").asString
+                return when (method) {
+                    "initialize" -> jsonResult(json, """{"protocolVersion":"2025-06-18","serverInfo":{"name":"slow"}}""")
+                        .setHeader("Mcp-Session-Id", "s")
+                    "notifications/initialized" -> MockResponse().setResponseCode(202)
+                    "tools/call" -> jsonResult(json, """{"content":[{"type":"text","text":"late"}],"isError":false}""")
+                        .setBodyDelay(8, java.util.concurrent.TimeUnit.SECONDS)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val client = McpClient(serverEntity(server, id = 6, bearer = ""))
+        try {
+            val outcome = kotlinx.coroutines.CompletableDeferred<Throwable>()
+            val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+                try {
+                    client.callTool("slow", "{}")
+                    outcome.complete(IllegalStateException("tool finished"))
+                } catch (t: Throwable) {
+                    outcome.complete(t)
+                }
+            }
+            kotlinx.coroutines.delay(300)
+            job.cancel()
+            val error = kotlinx.coroutines.withTimeout(4_000) { outcome.await() }
+            assertTrue(error.toString(), error is kotlinx.coroutines.CancellationException)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun sessionLossAndTimeoutsAreBounded() {
+        assertTrue(isMcpSessionLost("HTTP 404 from github on tools/call: session expired"))
+        assertTrue(isMcpSessionLost("HTTP 400 from github on tools/call: missing session"))
+        assertFalse(isMcpSessionLost("HTTP 500 from github on tools/call: boom"))
+        assertTrue(McpClient.MCP_READ_TIMEOUT_MINUTES >= 2)
+        assertTrue(McpClient.MCP_CONNECT_TIMEOUT_SEC <= 15)
     }
 
     @Test

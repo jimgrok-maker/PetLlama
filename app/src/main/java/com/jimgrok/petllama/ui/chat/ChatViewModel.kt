@@ -42,6 +42,7 @@ import com.jimgrok.petllama.network.saveChatParams
 import com.jimgrok.petllama.network.withReasoning
 import com.jimgrok.petllama.network.toUserMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,8 +122,21 @@ class ChatViewModel : ViewModel() {
      * Sends are not tied to the screen loader. Cancelling a /props read or
      * reloading models must not cancel MCP initialize.
      */
-    private val generationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val generationScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e ->
+            _state.update {
+                it.copy(
+                    streaming = false,
+                    compacting = false,
+                    speedLive = false,
+                    error = e.toUserMessage()
+                )
+            }
+        }
+    )
     private var streamJob: Job? = null
+    /** Bumped for every send/compact so a cancelled job cannot unlock a newer one. */
+    private var generationEpoch = 0
     private var loadJob: Job? = null
     private var propsJob: Job? = null
     private var nextTempId = -1L
@@ -273,8 +287,10 @@ class ChatViewModel : ViewModel() {
     }
 
     fun newConversation() {
-        streamJob?.cancel()
+        val running = streamJob
+        running?.cancel()
         viewModelScope.launch {
+            running?.join()
             val serverId = _state.value.server?.id ?: return@launch
             val id = withContext(Dispatchers.IO) {
                 Db.conversations.insert(
@@ -298,8 +314,10 @@ class ChatViewModel : ViewModel() {
     }
 
     fun openConversation(id: Long) {
-        streamJob?.cancel()
+        val running = streamJob
+        running?.cancel()
         viewModelScope.launch {
+            running?.join()
             val loaded = withContext(Dispatchers.IO) {
                 Db.conversations.messagesFor(id) to Db.conversations.getById(id)
             }
@@ -335,10 +353,12 @@ class ChatViewModel : ViewModel() {
 
     fun deleteConversation(id: Long) {
         val deletingActive = _state.value.activeConversationId == id
+        val running = if (deletingActive) streamJob else null
         if (deletingActive) {
-            streamJob?.cancel()
+            running?.cancel()
         }
         viewModelScope.launch {
+            running?.join()
             val conv = withContext(Dispatchers.IO) { Db.conversations.getById(id) } ?: return@launch
             withContext(Dispatchers.IO) { Db.conversations.deleteConversation(conv) }
             if (_state.value.activeConversationId == id) {
@@ -435,23 +455,29 @@ class ChatViewModel : ViewModel() {
             )
         }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val droppingSummary = _state.value.messages.any { it.id in dropIds && it.isSummary } ||
-                    withContext(Dispatchers.IO) {
-                        Db.conversations.messagesFor(convId).any { it.id in dropIds && it.isSummary }
-                    }
-                if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
-                if (droppingSummary) Db.conversations.clearOmitted(convId)
-                droppingSummary
-            }.also { droppingSummary ->
-                if (droppingSummary) {
-                    _state.update { st ->
-                        st.copy(messages = st.messages.map { it.copy(omittedFromModel = false) })
+            try {
+                withContext(Dispatchers.IO) {
+                    val droppingSummary = _state.value.messages.any { it.id in dropIds && it.isSummary } ||
+                        withContext(Dispatchers.IO) {
+                            Db.conversations.messagesFor(convId).any { it.id in dropIds && it.isSummary }
+                        }
+                    if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
+                    if (droppingSummary) Db.conversations.clearOmitted(convId)
+                    droppingSummary
+                }.also { droppingSummary ->
+                    if (droppingSummary) {
+                        _state.update { st ->
+                            st.copy(messages = st.messages.map { it.copy(omittedFromModel = false) })
+                        }
                     }
                 }
+                val auto = needsAutoCompact(_state.value)
+                launchSendJob(newText, reuseExistingUser = false, presetConvId = convId, autoCompactFirst = auto)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(streaming = false, error = e.toUserMessage()) }
             }
-            val auto = needsAutoCompact(_state.value)
-            launchSendJob(newText, reuseExistingUser = false, presetConvId = convId, autoCompactFirst = auto)
         }
     }
 
@@ -473,11 +499,17 @@ class ChatViewModel : ViewModel() {
             )
         }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
+            try {
+                withContext(Dispatchers.IO) {
+                    if (dropIds.isNotEmpty()) Db.conversations.deleteMessagesByIds(dropIds)
+                }
+                val auto = needsAutoCompact(_state.value)
+                launchSendJob(lastUser.content, reuseExistingUser = true, presetConvId = convId, autoCompactFirst = auto)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(streaming = false, error = e.toUserMessage()) }
             }
-            val auto = needsAutoCompact(_state.value)
-            launchSendJob(lastUser.content, reuseExistingUser = true, presetConvId = convId, autoCompactFirst = auto)
         }
     }
 
@@ -488,7 +520,12 @@ class ChatViewModel : ViewModel() {
 
     fun stop() {
         if (SystemClock.elapsedRealtime() < stopAllowedAtElapsedMs) return
-        streamJob?.cancel()
+        val job = streamJob
+        if (job == null || !job.isActive) {
+            _state.update { it.copy(streaming = false, compacting = false, speedLive = false) }
+            return
+        }
+        job.cancel()
     }
 
     override fun onCleared() {
@@ -501,7 +538,11 @@ class ChatViewModel : ViewModel() {
     private suspend fun persistMessage(message: MessageEntity): Long =
         withContext(Dispatchers.IO) { Db.conversations.insertMessage(message) }
 
-    private fun applyServerStats(stats: CompletionStats) {
+    private fun applyServerStats(stats: CompletionStats, convId: Long) {
+        if (_state.value.activeConversationId != convId) {
+            stats.usedTokens?.takeIf { it > 0 }?.let { persistUsedTokens(convId, it) }
+            return
+        }
         _state.update { st ->
             st.copy(
                 tokensPerSecond = stats.predictedPerSecond ?: st.tokensPerSecond,
@@ -511,11 +552,10 @@ class ChatViewModel : ViewModel() {
                 speedLive = stats.predictedPerSecond == null
             )
         }
-        stats.usedTokens?.takeIf { it > 0 }?.let { persistUsedTokens(it) }
+        stats.usedTokens?.takeIf { it > 0 }?.let { persistUsedTokens(convId, it) }
     }
 
-    private fun persistUsedTokens(tokens: Int) {
-        val convId = _state.value.activeConversationId ?: return
+    private fun persistUsedTokens(convId: Long, tokens: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val conv = Db.conversations.getById(convId) ?: return@launch
             Db.conversations.update(conv.copy(usedTokens = tokens))
@@ -557,6 +597,7 @@ class ChatViewModel : ViewModel() {
             )
         )
         _state.update { st ->
+            if (st.activeConversationId != convId) return@update st
             st.copy(messages = st.messages.map { msg ->
                 if (msg.id == streaming.id) {
                     msg.copy(
@@ -570,6 +611,24 @@ class ChatViewModel : ViewModel() {
                 }
             })
         }
+    }
+
+    /** Saves a partial reply when Stop or a conversation switch removed the live bubble. */
+    private suspend fun persistPartialAssistant(convId: Long, content: String, reasoning: String?) {
+        val split = extractThinkTags(content)
+        val think = listOfNotNull(reasoning, split.reasoning.takeIf { it.isNotEmpty() })
+            .joinToString("\n\n")
+            .ifBlank { null }
+        val answer = split.answer
+        if (answer.isBlank() && think.isNullOrBlank()) return
+        persistMessage(
+            MessageEntity(
+                conversationId = convId,
+                role = "assistant",
+                content = answer,
+                reasoning = think
+            )
+        )
     }
 
     private fun replaceAssistantContent(convId: Long, text: String) {
@@ -619,7 +678,7 @@ class ChatViewModel : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 sessions.remove(server.id)?.let { runCatching { it.close() } }
-                problems += "${server.name}: ${e.explain()}"
+                problems += shortMcpProblem(server.name, e)
             }
         }
         if (problems.isNotEmpty()) {
@@ -629,12 +688,19 @@ class ChatViewModel : ViewModel() {
         return catalog.takeIf { it.tools.isNotEmpty() }
     }
 
-    fun send(text: String) {
-        if (text.isBlank() || _state.value.streaming || _state.value.compacting) return
-        val auto = needsAutoCompact(_state.value)
-        if (!auto) {
-            _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
+    fun send(text: String): Boolean {
+        if (!canAcceptSend(text, _state.value.streaming, _state.value.compacting)) return false
+        if (_state.value.server == null) {
+            _state.update { it.copy(error = "Pick a server first.") }
+            return false
         }
+        val model = _state.value.selectedModel.ifEmpty { _state.value.models.firstOrNull()?.id }
+        if (model == null) {
+            _state.update { it.copy(error = "No model loaded on this server.") }
+            return false
+        }
+        _state.update { it.copy(streaming = true, error = null, toolNotice = null) }
+        val auto = needsAutoCompact(_state.value)
         launchSendJob(
             text,
             reuseExistingUser = false,
@@ -642,6 +708,7 @@ class ChatViewModel : ViewModel() {
             autoCompactFirst = auto,
             saveUserFirst = auto
         )
+        return true
     }
 
     /** Summarize older turns. Disabled while a reply or another compact is running. */
@@ -653,7 +720,17 @@ class ChatViewModel : ViewModel() {
         }
         stopAllowedAtElapsedMs = SystemClock.elapsedRealtime() + 300L
         streamJob?.cancel()
-        streamJob = generationScope.launch { compactConversation() }
+        _state.update { it.copy(compacting = true, error = null) }
+        val epoch = ++generationEpoch
+        streamJob = generationScope.launch {
+            try {
+                compactConversation()
+            } finally {
+                if (generationEpoch == epoch) {
+                    _state.update { it.copy(compacting = false, streaming = false, speedLive = false) }
+                }
+            }
+        }
     }
 
     private fun needsAutoCompact(state: UiState): Boolean =
@@ -788,7 +865,7 @@ class ChatViewModel : ViewModel() {
                 val estimated = estimateUsedTokens(next).takeIf { it > 0 }
                 st.copy(messages = next, compacting = false, usedTokens = estimated)
             }
-            _state.value.usedTokens?.let { persistUsedTokens(it) }
+            _state.value.usedTokens?.let { persistUsedTokens(convId, it) }
             return true
         } catch (e: CancellationException) {
             _state.update { it.copy(compacting = false, streaming = if (stayStreaming) it.streaming else false) }
@@ -820,7 +897,9 @@ class ChatViewModel : ViewModel() {
 
         stopAllowedAtElapsedMs = SystemClock.elapsedRealtime() + 300L
         streamJob?.cancel()
+        val epoch = ++generationEpoch
         streamJob = generationScope.launch {
+          try {
             val convId = presetConvId ?: withContext(Dispatchers.IO) {
                 val id = Db.conversations.insert(
                     ConversationEntity(serverId = server.id, model = model)
@@ -876,6 +955,9 @@ class ChatViewModel : ViewModel() {
             val client = LlamaClient(server)
             val sessions = mutableMapOf<Long, McpClient>()
             var toolBubbleId: Long? = null
+            val pendingAnswer = StringBuilder()
+            val pendingReasoning = StringBuilder()
+            var pendingOpen = false
 
             var error: String? = null
             try {
@@ -905,6 +987,8 @@ class ChatViewModel : ViewModel() {
                         mcp.callTool(exposed.tool.name, args)
                     },
                     onContent = { chunk ->
+                        pendingOpen = true
+                        pendingAnswer.append(chunk)
                         appendAssistantChunk(convId, chunk)
                         val speed = liveSpeed.onContentDelta()
                         if (speed != null) {
@@ -913,12 +997,27 @@ class ChatViewModel : ViewModel() {
                             }
                         }
                     },
-                    onContentRevised = { revised -> replaceAssistantContent(convId, revised) },
-                    onMetrics = { stats -> applyServerStats(stats) },
-                    onReasoning = { chunk -> appendReasoning(convId, chunk) },
-                    onReasoningRevised = { revised -> replaceAssistantReasoning(convId, revised) },
+                    onContentRevised = { revised ->
+                        pendingAnswer.clear()
+                        pendingAnswer.append(revised)
+                        replaceAssistantContent(convId, revised)
+                    },
+                    onMetrics = { stats -> applyServerStats(stats, convId) },
+                    onReasoning = { chunk ->
+                        pendingOpen = true
+                        pendingReasoning.append(chunk)
+                        appendReasoning(convId, chunk)
+                    },
+                    onReasoningRevised = { revised ->
+                        pendingReasoning.clear()
+                        pendingReasoning.append(revised)
+                        replaceAssistantReasoning(convId, revised)
+                    },
                     onRoundDone = {
                         finishAssistantBubble(convId)
+                        pendingAnswer.clear()
+                        pendingReasoning.clear()
+                        pendingOpen = false
                         liveSpeed.reset()
                         _state.update { it.copy(speedLive = false) }
                     },
@@ -973,7 +1072,7 @@ class ChatViewModel : ViewModel() {
                     val cap = s.maxToolCalls.coerceIn(1, 100)
                     _state.update {
                         it.copy(
-                            toolNotice = "Stopped after $cap tool calls. Open chat settings and raise Max tool calls if it should keep going."
+                            toolNotice = "Stopped after $cap tool calls. Send Continue, or raise Max tool calls in chat settings."
                         )
                     }
                 }
@@ -985,14 +1084,31 @@ class ChatViewModel : ViewModel() {
                 sessions.values.forEach { runCatching { it.close() } }
                 GenerationGuard.stop()
                 withContext(NonCancellable) {
-                    finishAssistantBubble(convId)
-                    _state.update { st ->
-                        st.copy(
-                            messages = st.messages.filterNot { it.isStreaming && it.role == "tool" && it.content == "Running…" },
-                            streaming = false,
-                            speedLive = false,
-                            error = error ?: st.error
-                        )
+                    val showingThisChat = _state.value.activeConversationId == convId &&
+                        _state.value.messages.any { it.isStreaming && it.role == "assistant" }
+                    runCatching {
+                        if (showingThisChat) {
+                            finishAssistantBubble(convId)
+                        } else if (pendingOpen) {
+                            persistPartialAssistant(
+                                convId,
+                                pendingAnswer.toString(),
+                                pendingReasoning.toString().ifBlank { null }
+                            )
+                        }
+                    }.onFailure { saveError ->
+                        if (error == null) error = saveError.toUserMessage()
+                    }
+                    if (generationEpoch == epoch) {
+                        _state.update { st ->
+                            st.copy(
+                                messages = st.messages.filterNot { it.isStreaming && it.role == "tool" && it.content == "Running…" },
+                                streaming = false,
+                                compacting = false,
+                                speedLive = false,
+                                error = error ?: st.error
+                            )
+                        }
                     }
                     withContext(Dispatchers.IO) {
                         val conv = Db.conversations.getById(convId)
@@ -1007,6 +1123,28 @@ class ChatViewModel : ViewModel() {
                     }
                 }
             }
+          } catch (e: CancellationException) {
+              if (generationEpoch == epoch) {
+                  _state.update { it.copy(streaming = false, compacting = false, speedLive = false) }
+              }
+              throw e
+          } catch (e: Exception) {
+              if (generationEpoch == epoch) {
+                  _state.update {
+                      it.copy(streaming = false, compacting = false, speedLive = false, error = e.toUserMessage())
+                  }
+              }
+          } finally {
+              if (generationEpoch == epoch) {
+                  _state.update { st ->
+                      if (st.streaming || st.compacting) {
+                          st.copy(streaming = false, compacting = false, speedLive = false)
+                      } else {
+                          st
+                      }
+                  }
+              }
+          }
         }
     }
 
@@ -1043,6 +1181,15 @@ class ChatViewModel : ViewModel() {
     private companion object {
         const val CHAT_PARAMS_PREFS = "petllama_chat_params"
     }
+}
+
+internal fun canAcceptSend(text: String, streaming: Boolean, compacting: Boolean): Boolean =
+    text.isNotBlank() && !streaming && !compacting
+
+internal fun shortMcpProblem(serverName: String, error: Throwable): String {
+    val raw = error.message?.lineSequence()?.firstOrNull()?.trim().orEmpty()
+        .ifBlank { error.javaClass.simpleName }
+    return "$serverName: ${raw.take(140)}"
 }
 
 private fun ChatViewModel.UiState.toStored() = StoredChatParams(

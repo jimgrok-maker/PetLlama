@@ -175,6 +175,67 @@ class LlamaClientTest {
     }
 
     @Test
+    fun streamChatFailsOnAnErrorPayload() = runBlocking {
+        val bad = MockWebServer()
+        bad.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: {\"error\":{\"message\":\"slot unavailable\"}}\n\n")
+        )
+        bad.start()
+        try {
+            val base = bad.url("/").toString().trimEnd('/')
+            val result = runCatching {
+                withTimeout(10_000) {
+                    LlamaClient(ServerEntity(name = "bad", url = base, apiKey = "k"))
+                        .streamChat(ChatRequest(model = "m", messages = listOf(Msg("user", "Hi"))))
+                        .toList()
+                }
+            }
+            assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("slot unavailable"))
+        } finally {
+            bad.shutdown()
+        }
+    }
+
+    @Test
+    fun streamChatSkipsAMalformedChunkAndKeepsTheRest() = runBlocking {
+        val mixed = MockWebServer()
+        mixed.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {not json\n\n" +
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}]}\n\n" +
+                        "data: [DONE]\n\n"
+                )
+        )
+        mixed.start()
+        try {
+            val base = mixed.url("/").toString().trimEnd('/')
+            val tokens = withTimeout(10_000) {
+                LlamaClient(ServerEntity(name = "mix", url = base, apiKey = "k"))
+                    .streamChat(ChatRequest(model = "m", messages = listOf(Msg("user", "Hi"))))
+                    .toList()
+                    .mapNotNull { (it as? StreamEvent.Content)?.text }
+            }
+            assertEquals(listOf("kept"), tokens)
+        } finally {
+            mixed.shutdown()
+        }
+    }
+
+    @Test
+    fun streamTimeoutsStayLongEnoughForLocalThinking() {
+        assertTrue(LlamaClient.STREAM_READ_TIMEOUT_MINUTES >= 10)
+        assertTrue(LlamaClient.STREAM_WRITE_TIMEOUT_SECONDS >= 30)
+        assertEquals("kept", sseDataPayload("data: kept"))
+        assertEquals("[DONE]", sseDataPayload("[DONE]"))
+        assertEquals("slot unavailable", streamPayloadError("""{"error":{"message":"slot unavailable"}}"""))
+        assertNull(streamPayloadError("""{"choices":[]}"""))
+    }
+
+    @Test
     fun cancellingTheStreamEndsQuietly() = runBlocking {
         val hanging = MockWebServer()
         // Accepts the socket and never answers, like a server that stalls mid-reply.

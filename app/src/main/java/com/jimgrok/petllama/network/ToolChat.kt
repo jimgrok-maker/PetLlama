@@ -111,7 +111,13 @@ suspend fun runToolLoop(
     var executed = 0
     var truncatedByLimit = false
     var meteredPrompt = promptTokens?.takeIf { it > 0 }
+    var rounds = 0
     while (true) {
+        rounds++
+        // Tool rounds plus one final answer. Anything past that is a stuck loop.
+        if (rounds > limit + 2) {
+            return LoopResult(hitToolLimit = true)
+        }
         if (executed > 0) {
             beforeRound()?.let { rebuilt ->
                 messages.clear()
@@ -203,7 +209,7 @@ suspend fun runToolLoop(
         }
         onRoundDone()
         if (!underLimit) {
-            return LoopResult(hitToolLimit = truncatedByLimit || (toolsAvailable && executed > 0 && attemptedCalls.isNotEmpty()))
+            return LoopResult(hitToolLimit = truncatedByLimit || (toolsAvailable && executed >= limit))
         }
         if (attemptedCalls.isEmpty()) {
             return LoopResult(hitToolLimit = truncatedByLimit)
@@ -248,7 +254,7 @@ suspend fun runToolLoop(
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    McpCallResult("Tool error: ${e.explain()}", isError = true)
+                    McpCallResult("Tool error: ${shortToolError(e)}", isError = true)
                 }
             }
             val text = capToolResult(outcome.text, resultCap)
@@ -265,6 +271,11 @@ suspend fun runToolLoop(
         }
         executed += batch.size
     }
+}
+
+internal fun shortToolError(error: Throwable): String {
+    val raw = error.message?.lineSequence()?.firstOrNull()?.trim().orEmpty()
+    return raw.ifBlank { "failed" }.take(160)
 }
 
 private data class PendingCall(

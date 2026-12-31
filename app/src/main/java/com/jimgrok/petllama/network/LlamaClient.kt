@@ -1,5 +1,6 @@
 package com.jimgrok.petllama.network
 
+import com.google.gson.JsonParser
 import com.jimgrok.petllama.data.ServerEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CancellableContinuation
@@ -127,11 +128,11 @@ class LlamaClient(private val server: ServerEntity) {
             close(e)
             return@callbackFlow
         }
-        // No read, write, or whole-call timeout. A local model can sit silent for a
-        // long time while it reads a big tool result before the first token.
+        // Local models can sit silent for a long time while they read a big tool
+        // result. The read timeout is long enough for that, and still ends a dead socket.
         val call = client.newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(STREAM_READ_TIMEOUT_MINUTES, TimeUnit.MINUTES)
+            .writeTimeout(STREAM_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
             .newCall(req)
@@ -147,9 +148,9 @@ class LlamaClient(private val server: ServerEntity) {
                     if (source != null) {
                         while (!source.exhausted()) {
                             val line = source.readUtf8Line() ?: break
-                            if (line.isEmpty() || !line.startsWith("data:")) continue
-                            val payload = line.removePrefix("data:").trim()
+                            val payload = sseDataPayload(line) ?: continue
                             if (payload == "[DONE]") break
+                            streamPayloadError(payload)?.let { throw RuntimeException(it) }
                             parseCompletionStats(payload)?.let { send(StreamEvent.Metrics(it)) }
                             val chunk = runCatching {
                                 GsonHolder.gson.fromJson(payload, ChatChunk::class.java)
@@ -233,6 +234,10 @@ class LlamaClient(private val server: ServerEntity) {
     }
 
     companion object {
+        /** Silence this long means the LAN server is gone, not merely thinking. */
+        internal const val STREAM_READ_TIMEOUT_MINUTES = 15L
+        internal const val STREAM_WRITE_TIMEOUT_SECONDS = 60L
+
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
@@ -283,6 +288,30 @@ class LlamaClient(private val server: ServerEntity) {
             })
         }
     }
+}
+
+/** SSE `data:` line, or a bare JSON line from a server that skipped the prefix. */
+internal fun sseDataPayload(line: String): String? {
+    val trimmed = line.trimEnd('\r')
+    if (trimmed.startsWith("data:")) return trimmed.removePrefix("data:").trim().ifEmpty { null }
+    val bare = trimmed.trim()
+    if (bare.startsWith("{") || bare == "[DONE]") return bare
+    return null
+}
+
+/** llama-server and OpenAI-style streams sometimes send `{"error":...}` instead of a chunk. */
+internal fun streamPayloadError(payload: String): String? {
+    val root = runCatching { JsonParser.parseString(payload) }.getOrNull() ?: return null
+    if (!root.isJsonObject) return null
+    val error = root.asJsonObject.get("error") ?: return null
+    if (error.isJsonNull) return null
+    val message = when {
+        error.isJsonPrimitive -> error.asString
+        error.isJsonObject -> error.asJsonObject.get("message")
+            ?.takeIf { it.isJsonPrimitive }?.asString
+        else -> null
+    }
+    return message?.takeIf { it.isNotBlank() } ?: "The model server returned an error."
 }
 
 private fun endpoint(base: String, path: String): String {
