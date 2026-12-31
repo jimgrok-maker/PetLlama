@@ -28,7 +28,7 @@ class CompactHistoryTest {
             UiMessage(8, "assistant", "a4")
         )
         val omit = messagesToOmit(history).toSet()
-        assertEquals(setOf(1L, 2L, 3L, 4L), omit)
+        assertEquals(setOf(1L, 2L, 3L, 4L, 5L, 6L), omit)
         val marked = history.map { if (it.id in omit) it.copy(omittedFromModel = true) else it }
         val summary = UiMessage(9, "user", SUMMARY_PREFIX + "facts", isSummary = true)
         val idx = marked.indexOfFirst { !it.omittedFromModel }
@@ -36,11 +36,9 @@ class CompactHistoryTest {
         val sent = outgoingMessages(after, systemPrompt = "sys")
         assertEquals("sys", sent.first().content)
         assertEquals(SUMMARY_PREFIX + "facts", sent[1].content)
-        assertEquals("three", sent[2].content)
-        assertEquals("a3", sent[3].content)
-        assertEquals("four", sent[4].content)
-        assertEquals("a4", sent[5].content)
-        assertFalse(sent.any { it.content == "one" || it.content == "two" })
+        assertEquals("four", sent[2].content)
+        assertEquals("a4", sent[3].content)
+        assertFalse(sent.any { it.content == "one" || it.content == "two" || it.content == "three" })
     }
 
     @Test
@@ -104,7 +102,7 @@ class CompactHistoryTest {
             UiMessage(6, "user", "four"),
             UiMessage(7, "assistant", "a4")
         )
-        assertEquals(listOf(20L, 2L, 3L), messagesToOmit(history))
+        assertEquals(listOf(20L, 2L, 3L, 4L, 5L), messagesToOmit(history))
     }
 
     @Test
@@ -124,13 +122,51 @@ class CompactHistoryTest {
     }
 
     @Test
-    fun twoTurnsAreNotCompacted() {
+    fun twoTurnsKeepOnlyTheLatestTurn() {
         val history = listOf(
             UiMessage(1, "user", "one"),
             UiMessage(2, "assistant", "a"),
             UiMessage(3, "user", "two")
         )
-        assertEquals(emptyList<Long>(), messagesToOmit(history))
+        assertEquals(listOf(1L, 2L), messagesToOmit(history))
+    }
+
+    @Test
+    fun oneToolHeavyTurnCanCompactOlderToolRounds() {
+        val history = listOf(
+            UiMessage(1, "user", "read the repo"),
+            UiMessage(2, "tool", "file one", toolName = "github / get_file_contents"),
+            UiMessage(3, "tool", "file two", toolName = "github / get_file_contents"),
+            UiMessage(4, "assistant", "done")
+        )
+        assertEquals(listOf(2L, 3L), messagesToOmit(history))
+    }
+
+    @Test
+    fun summaryUsesReasoningWhenTheAnswerIsEmpty() {
+        assertEquals("kept facts", summaryAnswer("", "<think>hidden</think>kept facts"))
+        assertEquals("plain summary", summaryAnswer("<think>scratch</think>plain summary", "ignored"))
+    }
+
+    @Test
+    fun usedTokensCanBeEstimatedFromSavedMessages() {
+        val history = listOf(
+            UiMessage(1, "user", "abcd"),
+            UiMessage(2, "assistant", "efgh", reasoning = "ijkl")
+        )
+        assertEquals(3, estimateUsedTokens(history))
+    }
+
+    @Test
+    fun summaryInputDropsOldestRowsUntilItFits() {
+        val messages = listOf(
+            Msg("user", "a".repeat(4_000)),
+            Msg("assistant", "b".repeat(4_000)),
+            Msg("user", "Summarize")
+        )
+        val fitted = fitSummaryMessages(messages, contextTokens = 1_500, maxTokens = 512)
+        assertTrue(fitted.size < messages.size)
+        assertEquals("Summarize", fitted.last().content)
     }
 
     @Test
